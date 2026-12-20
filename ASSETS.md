@@ -18,3 +18,5 @@ LICENSE の MIT ライセンスの対象外で、権利は作者に帰属しま�
 - mio_blink_v20.webp
 - mio_smile_v20.webp
 - mio_talk_v20.webp
+- docs/screenshot_main.jpg (screenshot containing the character)
+- docs/upscale_before_after.jpg (sample output image)
