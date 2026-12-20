@@ -57,7 +57,7 @@ def _save_meta(job):
                  "mode", "guide_video", "char_descs", "keep_audio",
                  "voice_audio", "sfx_audio",
                  "save_dir", "upscale_scale", "upscale_src", "out_ext",
-                 "saved_path")}
+                 "saved_path", "log")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
                                      encoding="utf-8")
     except Exception:
@@ -95,9 +95,12 @@ for _job in sorted(_restored, key=lambda j: j.get("created") or 0):
 
 KNOTS = "1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0"
 
+def comfy_ports():
+    return [int(p) for p in os.environ.get("TELA_COMFY_PORTS", "8188,8189").split(",") if p.strip().isdigit()]
+
 def comfy_busy():
-    """8188/8189のキューが空かGETで確認。届かない場合は不明として通す。"""
-    for port in [int(p) for p in os.environ.get("TELA_COMFY_PORTS", "8188,8189").split(",") if p.strip().isdigit()]:
+    """ComfyUIキューの実行中/待ちポート。届かない場合は不明として通す。"""
+    for port in comfy_ports():
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{port}/queue", timeout=3) as r:
                 q = json.loads(r.read())
@@ -106,6 +109,49 @@ def comfy_busy():
         except Exception:
             pass
     return None
+
+def _vram_used_mib():
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+                              "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+        return int(float(out.splitlines()[0].strip()))
+    except Exception:
+        return None
+
+def free_comfy_models(job):
+    """キュー空のComfyUIに残ったモデルを解放し、tela用VRAMを空ける。
+    2026-12-20実測: キュー空でも8188/8189常駐モデルでVRAM 9.8GiB使用、
+    tela preflight OOM (exit 1)。/free解放で9905->1334MiB。"""
+    if MOCK:
+        return
+    before = _vram_used_mib()
+    freed = []
+    for port in comfy_ports():
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/queue", timeout=3) as r:
+                q = json.loads(r.read())
+            if q.get("queue_running") or q.get("queue_pending"):
+                continue  # 生成中は触らない
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/free",
+                data=json.dumps({"unload_models": True, "free_memory": True}).encode(),
+                headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=10) as r:
+                r.read()
+            freed.append(port)
+        except Exception:
+            pass
+    if freed:
+        # 解放反映待ち（最大15秒、4GiB未満で十分）
+        for _ in range(15):
+            used = _vram_used_mib()
+            if used is None or used < 4096:
+                break
+            time.sleep(1)
+        after = _vram_used_mib()
+        job["log"].append(
+            f"ComfyUIモデル解放 {freed}: VRAM {before}MiB -> {after}MiB")
 
 def tela_pids():
     """実行中のtela.exeのPID一覧（UI外の生成検知用）。取れなければ空。"""
@@ -905,6 +951,7 @@ def run_job(job):
             job["log"].append("mode=" + mode)
             env = dict(os.environ, TELA_MODELS=MODELS, TELA_FFMPEG=FFMPEG, TELA_FFPROBE=FFPROBE, TELA_OVERWRITE="1")
             unload_ollama(job)
+            free_comfy_models(job)
             job["log"].append("tela render 開始")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=env, cwd=str(jdir))
@@ -922,7 +969,8 @@ def run_job(job):
                         parse_progress(job, line)
             rc = proc.wait()
             if rc != 0 or not out.exists() or out.stat().st_size == 0:
-                raise RuntimeError(f"tela終了コード {rc}。ログ末尾を確認してにゃん")
+                tail = next((x for x in reversed(job["log"]) if "out of memory" in x or x.startswith("tela:")), "")
+                raise RuntimeError(f"tela終了コード {rc}。ログ末尾を確認してにゃん" + (f" / {tail}" if tail else ""))
         job["percent"] = 100; job["stage"] = "完了"; job["status"] = "done"
         job["size_bytes"] = out.stat().st_size
         job["out_ext"] = ".mp4"
@@ -1714,7 +1762,7 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v22 AUDIO CHECKS · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v23 VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);

@@ -177,6 +177,10 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 - **生成が異常に遅い**：他のGPU作業（LoRA学習、ComfyUI、LM Studioの
   モデル常駐など）と取り合っている可能性が高いです。システムグラフの
   VRAMが満杯に近い場合は、他方を止めるか終わるのを待ってください。
+- **生成開始直後にVRAM不足（OOM）で落ちる**：ComfyUIのキューが空でも
+  モデルがVRAMに常駐していると起きます。v23以降は生成直前に、キュー空の
+  ComfyUI（既定8188/8189）へ自動でモデル解放を送ってから生成します
+  （生成中のComfyUIには触りません）。エラー文面にはtelaログ末尾も出ます。
 - **モデルが見つからない**：`TELA_MODELS` の指すフォルダに、下記の
   ファイル名どおりに置かれているか確認してください。ComfyUIの
   モデルフォルダをそのまま指しても構いません。
@@ -469,6 +473,11 @@ or faces that already broke during generation.
 
 - **Abnormally slow** — another GPU job is probably competing. If VRAM is
   nearly full in the system panel, stop or wait for the other work.
+- **Out of memory right at generation start** — this happens when ComfyUI
+  models stay resident in VRAM even with an empty queue. Since v23, the
+  console automatically asks idle ComfyUI instances (default 8188/8189) to
+  unload their models before generating (busy instances are left alone),
+  and error messages include the tail of the tela log.
 - **Model not found** — check the exact filenames under `TELA_MODELS`.
   Pointing it at an existing ComfyUI models folder is fine.
 - **Ollama conversion fails** — generation still works without Ollama;
