@@ -1,8 +1,8 @@
 # Third-party notices / 第三者ライセンス表示
 
 This repository is an unofficial, independent user-interface layer.
-It does **not** bundle, redistribute, or modify any of the third-party
-software or model weights listed below. Each item must be obtained by
+Except for the Orbitron font subset noted below, it does **not** bundle,
+redistribute, or modify any of the third-party software or model weights listed below. Each item must be obtained by
 the user from its official source and used under its own license.
 The summaries here are for convenience only and are not legal advice;
 the official license text of each project prevails.
@@ -153,3 +153,13 @@ recommendation or a license grant.
 - UI code: MIT — see [LICENSE](LICENSE).
 - "Mio" character images and screenshots containing them: not MIT,
   all rights reserved — see [ASSETS.md](ASSETS.md).
+
+## Orbitron font — SIL Open Font License 1.1
+
+- Project: https://github.com/theleagueof/orbitron
+- A subset containing only digits and "%" is embedded (base64 woff2) in
+  `tela_ui_server.py` for the generation-percentage display.
+- Copyright 2018 The Orbitron Project Authors, with Reserved Font Name "Orbitron".
+- Licensed under the SIL Open Font License, Version 1.1; full text in
+  [ORBITRON_OFL.txt](ORBITRON_OFL.txt). Commercial use and bundling are permitted
+  under the OFL terms (the font itself must not be sold on its own).

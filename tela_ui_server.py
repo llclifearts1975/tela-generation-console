@@ -3,7 +3,7 @@
 Windows PC常駐用。Python標準ライブラリのみ。既存ComfyUIには触れない
 (キュー確認のGETのみ。生成中なら開始を断る)。
 """
-import hmac, json, math, os, re, secrets, shutil, subprocess, sys
+import hashlib, hmac, json, math, os, re, secrets, shutil, subprocess, sys
 import threading, time, uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -12,6 +12,7 @@ import urllib.request
 
 BASE = Path(__file__).resolve().parent
 JOBS_DIR = BASE / "jobs"; JOBS_DIR.mkdir(exist_ok=True)
+PROJECTS_DIR = BASE / "projects"; PROJECTS_DIR.mkdir(exist_ok=True)  # v38: 再起動でも消えない
 TELA_EXE = os.environ.get("TELA_EXE", r"D:\tela\bin\tela.exe")
 MODELS = os.environ.get("TELA_MODELS", r"D:\ComfyUI_windows_portable\ComfyUI\models")
 FFMPEG = os.environ.get("TELA_FFMPEG", r"D:\H3-Creator-Studio\bin\ffmpeg.exe")
@@ -26,6 +27,206 @@ OLLAMA_DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "jaahas/qwen3.5-uncensored
 # アップスケール: Real-CUGAN (nihui版 ncnn-vulkan, MIT) アニメ向け
 REALCUGAN = os.environ.get("TELA_REALCUGAN",
     r"D:\tela\tools\realcugan\realcugan-ncnn-vulkan-20220728-windows\realcugan-ncnn-vulkan.exe")
+
+# ===== v59: モデル自動ダウンロード + マルチGPU選択 =====
+# 必要モデル7点（合計約66GB）。入手元は公式配布リポジトリのresolve直リンク。
+# Comfy-Org/MiniMax-H3（MiniMax H3 Community License）と
+# lightx2v/Minimax-h3-Turbo。ダウンロードは利用者の明示操作でのみ開始し、
+# .partへレジューム保存→サイズ+SHA256検証→正式名へ置換する。
+_HF = "https://huggingface.co/"
+MODEL_FILES = [
+    {"label": "FL2VA本体（通常/IN・OUT）",
+     "rel": "diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+     "size": 20970379616,
+     "sha256": "e889202c41dafb67b10d67b97f0d8541508036a6090af23425a5c2615d03c47a"},
+    {"label": "Ref2VA本体（人物強化/V2V）",
+     "rel": "diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors",
+     "size": 20970379616,
+     "sha256": "9255f52b6677845ad238f20dfaafa94727053694127ab7f255c048f0f9365779"},
+    {"label": "テキストエンコーダー Qwen3-VL 32B",
+     "rel": "text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+     "size": 15687142551,
+     "sha256": "35a88d51044231fe332301d7a62aa81e3f2cba62febeb446e2c1e3e0ef76f2c6"},
+    {"label": "映像VAE",
+     "rel": "vae/minimax_h3_video_vae_fp16.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_fp16.safetensors",
+     "size": 5207808496,
+     "sha256": "7c1f131492e7eddacaac9069a61b81bdd39de5cc96561e677c5eab1cdce5e522"},
+    {"label": "音声VAE",
+     "rel": "vae/minimax_h3_audio_vae_fp32.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+     "size": 605254808,
+     "sha256": "8e505d95dd1561d47abd43d4238fd40d9bb1ae9e147ed0a4cba778d76ae4db48"},
+    {"label": "FL2V Turbo LoRA（8step）",
+     "rel": "loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+     "url": _HF + "lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors",
+     "size": 1956193000,
+     "sha256": "08cfe946033af7d27719b964b6e0a0e50c32138daabbd6ce4137e23df6bf9980"},
+    {"label": "Ref2V Turbo LoRA（4step）",
+     "rel": "loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+     "url": _HF + "Comfy-Org/MiniMax-H3/resolve/main/loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors",
+     "size": 1956193000,
+     "sha256": "5b9ab5ade15d0775676d01a907268a69a1468dc6033b3b0d3ded5502f3ebb84c"},
+]
+_dl = {"running": False, "cancel": False, "file": None, "done_bytes": 0,
+       "total_bytes": 0, "file_done": 0, "file_total": 0,
+       "error": None, "finished": None, "speed_bps": 0}
+_dl_lock = threading.Lock()
+_mock_missing = {MODEL_FILES[1]["rel"], MODEL_FILES[5]["rel"]}
+_mock_done = set()
+
+def model_files_status():
+    """必要モデルの有無（サイズ一致で判定。SHA検証はDL完了時のみ）。"""
+    files, missing = [], 0
+    for m in MODEL_FILES:
+        if MOCK:
+            ok = m["rel"] not in _mock_missing or m["rel"] in _mock_done
+            have = m["size"] if ok else 0
+        else:
+            f = Path(MODELS) / m["rel"]
+            have = f.stat().st_size if f.exists() else 0
+            ok = have == m["size"]
+        if not ok:
+            missing += m["size"] - (have if have < m["size"] else 0)
+        files.append({"label": m["label"], "rel": m["rel"],
+                      "size": m["size"], "have": have, "ok": ok})
+    with _dl_lock:
+        dl = dict(_dl)
+    return {"models_dir": MODELS, "files": files,
+            "missing_bytes": missing, "all_ok": missing == 0,
+            "download": dl}
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(8 * 1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def _download_worker():
+    try:
+        todo = [m for m in MODEL_FILES
+                if not next(f["ok"] for f in model_files_status()["files"]
+                            if f["rel"] == m["rel"])]
+        with _dl_lock:
+            _dl.update(total_bytes=sum(m["size"] for m in todo),
+                       done_bytes=0, error=None, finished=None)
+        if not MOCK and todo:
+            root = Path(MODELS); root.mkdir(parents=True, exist_ok=True)
+            need = sum(m["size"] for m in todo)
+            free = shutil.disk_usage(root).free
+            if free < need:
+                raise RuntimeError(
+                    f"空き容量不足: 必要{need/1e9:.1f}GB / 空き{free/1e9:.1f}GB")
+        for m in todo:
+            with _dl_lock:
+                if _dl["cancel"]:
+                    raise RuntimeError("キャンセルされたにゃん")
+                _dl.update(file=m["label"], file_done=0,
+                           file_total=m["size"])
+            if MOCK:
+                for i in range(1, 11):
+                    with _dl_lock:
+                        if _dl["cancel"]:
+                            raise RuntimeError("キャンセルされたにゃん")
+                        _dl["file_done"] = m["size"] * i // 10
+                        _dl["speed_bps"] = 800_000_000
+                    time.sleep(0.15)
+                _mock_done.add(m["rel"])
+            else:
+                dest = Path(MODELS) / m["rel"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                part = Path(str(dest) + ".part")
+                offset = part.stat().st_size if part.exists() else 0
+                if offset >= m["size"]:
+                    offset = 0; part.unlink(missing_ok=True)
+                headers = {"User-Agent": "TelaGenerationConsole/1.0"}
+                if offset:
+                    headers["Range"] = f"bytes={offset}-"
+                req = urllib.request.Request(m["url"], headers=headers)
+                t0, got0 = time.time(), offset
+                with urllib.request.urlopen(req, timeout=60) as r:
+                    if offset and r.status != 206:
+                        offset = 0  # レジューム不可なら最初から
+                    mode = "ab" if offset else "wb"
+                    done = offset
+                    with open(part, mode) as f:
+                        while True:
+                            with _dl_lock:
+                                if _dl["cancel"]:
+                                    raise RuntimeError("キャンセルされたにゃん")
+                            chunk = r.read(1024 * 1024)
+                            if not chunk:
+                                break
+                            f.write(chunk); done += len(chunk)
+                            with _dl_lock:
+                                _dl["file_done"] = done
+                                el = max(time.time() - t0, 0.1)
+                                _dl["speed_bps"] = int((done - got0) / el)
+                if part.stat().st_size != m["size"]:
+                    raise RuntimeError(
+                        f"{m['label']}: サイズ不一致 "
+                        f"{part.stat().st_size} != {m['size']}")
+                if _sha256_file(part) != m["sha256"]:
+                    part.unlink(missing_ok=True)
+                    raise RuntimeError(f"{m['label']}: SHA256不一致。再実行してにゃん")
+                part.replace(dest)
+            with _dl_lock:
+                _dl["done_bytes"] += m["size"]
+                _dl["file_done"] = m["size"]
+        with _dl_lock:
+            _dl.update(finished="done", file=None)
+    except Exception as e:
+        with _dl_lock:
+            _dl.update(error=str(e), finished="error", file=None)
+    finally:
+        with _dl_lock:
+            _dl["running"] = False; _dl["cancel"] = False
+
+def start_model_download():
+    with _dl_lock:
+        if _dl["running"]:
+            return False
+        _dl.update(running=True, cancel=False, error=None, finished=None)
+    threading.Thread(target=_download_worker, daemon=True).start()
+    return True
+
+def gpu_devices():
+    """nvidia-smiで全GPU列挙。[{index,name,vram_total_gb,...}]。取れなければ空。"""
+    if MOCK:
+        return [{"index": 0, "name": "NVIDIA GeForce RTX 4070 Ti",
+                 "vram_total_gb": 12.3},
+                {"index": 1, "name": "NVIDIA GeForce RTX 3060",
+                 "vram_total_gb": 12.0}]
+    try:
+        out = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,name,memory.total",
+             "--format=csv,noheader,nounits"],
+            capture_output=True, text=True, timeout=5).stdout.strip()
+        devs = []
+        for line in out.splitlines():
+            f = [x.strip() for x in line.split(",")]
+            devs.append({"index": int(f[0]), "name": f[1],
+                         "vram_total_gb": round(float(f[2]) / 1024, 1)})
+        return devs
+    except Exception:
+        return []
+
+def clean_gpu_device(raw):
+    """GPU選択を検証。未指定/不正/存在しない番号はNone（自動=0番相当）。"""
+    try:
+        idx = int(raw)
+    except (TypeError, ValueError):
+        return None
+    if idx < 0 or idx > 15:
+        return None
+    devs = gpu_devices()
+    if devs and idx not in [d["index"] for d in devs]:
+        return None
+    return idx
 
 def load_key():
     k = os.environ.get("TELA_UI_KEY", "").strip()
@@ -44,9 +245,13 @@ MAX_QUEUE = 20
 lock = threading.Lock()
 queue_cond = threading.Condition(lock)
 running = {"id": None}
+running_procs = {}  # job_id -> Popen（生成中でも削除できるよう保持）
+deleted_jobs = set()  # 削除済みジョブ（表示・メタ復活を防ぐ）
 expanding = {"count": 0}  # Ollamaプロンプト変換中（他タブ分も含む）
 
 def _save_meta(job):
+    if job.get("id") in deleted_jobs:
+        return
     try:
         d = JOBS_DIR / job["id"]; d.mkdir(exist_ok=True)
         meta = {k: job.get(k) for k in
@@ -55,9 +260,458 @@ def _save_meta(job):
                  "mode", "guide_video", "char_descs", "keep_audio",
                  "voice_audio", "sfx_audio", "camera",
                  "save_dir", "upscale_scale", "upscale_src", "out_ext",
-                 "saved_path", "log")}
+                 "saved_path", "log", "project_id", "user_prompt", "idea",
+                 "storyboard", "ollama_model", "vram_budget", "dialogue", "gpu_device",
+                 "qc_feedback")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
                                      encoding="utf-8")
+    except Exception:
+        pass
+
+
+def _job_deleted(job):
+    return job.get("id") in deleted_jobs or job.get("cancel_requested")
+
+def _kill_proc_tree(proc):
+    """生成プロセスを止める（Windowsは子プロセスごと）。"""
+    try:
+        if proc is None or proc.poll() is not None:
+            return
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                           capture_output=True, timeout=15)
+        else:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except Exception:
+                proc.kill()
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+# ===== v38: 絵コンテモード + プロジェクト保存レポート =====
+# プロジェクトは jobs と違い再起動で消さない。同じ動画をまた作れるよう
+# プロンプト/シネマ指定/IN・OUT/参照/絵コンテ画像/シード/秒数/モデル/
+# 設定/生成結果を projects/<id>/ に保存し、report.md を出す。
+
+def _sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+def _clean_cuts(raw):
+    """絵コンテのカット列を検証して正規化する（最大12カット）。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if not isinstance(raw, list):
+        return []
+    cuts = []
+    for c in raw[:12]:
+        if not isinstance(c, dict):
+            continue
+        desc = str(c.get("desc", "")).strip()[:1000]
+        line = str(c.get("dialogue") or c.get("line") or "").strip()[:500]
+        dur = _clean_seconds(c.get("dur")) if c.get("dur") not in (None, "") else None
+        if dur is not None and dur <= 0:
+            dur = None
+        dlg_start = (_clean_seconds(c.get("dialogue_start"))
+                     if c.get("dialogue_start") not in (None, "") else None)
+        if dlg_start is not None and dlg_start < 0:
+            dlg_start = None
+        cuts.append({"desc": desc, "line": line, "dur": dur,
+                     "has_image": bool(c.get("has_image") or c.get("image")),
+                     "image": c.get("image") if isinstance(c.get("image"), str) else None,
+                     "speaker": str(c.get("speaker", "")).strip()[:80],
+                     "voice": str(c.get("voice", "")).strip()[:160],
+                     "dialogue": line,
+                     "dialogue_start": dlg_start})
+    return [c for c in cuts if c["desc"] or c["has_image"] or c["dialogue"]]
+
+def storyboard_ranges(cuts, seconds):
+    """各カットの開始-終了秒。dur指定があれば尊重し、残りを均等割りする。"""
+    total = float(seconds) if seconds else 5.2
+    fixed = sum(c["dur"] for c in cuts if c.get("dur"))
+    free = [c for c in cuts if not c.get("dur")]
+    each = max(0.5, (total - fixed) / len(free)) if free else 0
+    ranges, t = [], 0.0
+    for i, c in enumerate(cuts):
+        d = c.get("dur") or each
+        end = total if i == len(cuts) - 1 else min(total, t + d)
+        ranges.append((round(t, 2), round(end, 2)))
+        t = end
+    return ranges
+
+def storyboard_block(cuts, seconds, speaker_map=None, include_dialogue=True):
+    """絵コンテ説明を時間区間付きの確定ブロックにする（説明文は原文保持）。
+    各カットのセリフは公式形式でそのカットの行へ確定挿入する。"""
+    if not cuts:
+        return ""
+    ranges = storyboard_ranges(cuts, seconds)
+    if speaker_map is None:
+        speaker_map = dialogue_speaker_map(cut_dialogue_lines(cuts, seconds))
+    lines = ["STORYBOARD SEQUENCE (follow these cuts in exactly this order; "
+             "each cut fills its whole time range; cut cleanly at each boundary):"]
+    img_idx = 0
+    for i, (c, (a, b)) in enumerate(zip(cuts, ranges), 1):
+        img_note = ""
+        if c.get("has_image"):
+            img_idx += 1
+            img_note = (f" [storyboard image {img_idx}: match this cut's "
+                        "composition, subject, colors and lighting to that image]")
+        desc = c["desc"] or "The character faces the camera and speaks."
+        line = f"Cut {i} ({a:g}-{b:g}s): {desc}{img_note}"
+        if include_dialogue and str(c.get("dialogue") or c.get("line") or "").strip():
+            sent = dialogue_sentence(
+                {"speaker": c.get("speaker"), "voice": c.get("voice"),
+                 "text": c.get("dialogue") or c.get("line")}, speaker_map)
+            off = c.get("dialogue_start")
+            if off:
+                sent = f"At {a + off:g}s, " + sent
+            line = line.rstrip()
+            if line and not line.endswith((".", "!", "?", "。", "！", "？")):
+                line += "."
+            line += " " + sent
+        lines.append(line)
+    lines.append("Keep the same character identity, outfit, props and world "
+                 "across all cuts; only the framing/action changes per cut.")
+    if include_dialogue and any(c.get("dialogue") or c.get("line") for c in cuts):
+        lines.append("Speech rules: speak only the exact Japanese dialogue "
+                     "lines written above, in their own cuts; cuts without a "
+                     "dialogue line have no speech (sound effects / ambience only).")
+    return "\n".join(lines)
+
+def storyboard_prompt(cuts, seconds, camera, dialogue=None, sfx_audio=True):
+    """Ollama無しでも使える、説明文・絵コンテ・シネマ指定からのプロンプト変換。
+    セリフ（全体＋各カット）は公式形式で該当カットへ確定挿入する。"""
+    block = storyboard_block(cuts, seconds, include_dialogue=False)
+    text = ("One video built from the storyboard below. "
+            "Graceful continuous motion within each cut.\n\n" + block)
+    if camera and camera_terms(camera):
+        text = apply_camera_directive(text, camera, seconds)
+    combined = list(dialogue or []) + cut_dialogue_lines(cuts, seconds)
+    if combined:
+        text = apply_dialogue(text, combined, seconds, sfx_audio=sfx_audio,
+                              storyboard_boundary=False)
+    return text
+
+
+# ===== v43: セリフ欄（公式形式の確定挿入。Ollamaへ本文を渡さない） =====
+
+def _clean_dialogue(raw):
+    """セリフ行列を検証して正規化する（最大12行）。
+    各行: speaker（話者）/ voice（声の説明）/ start（開始秒・任意）/
+    text（日本語セリフ・複数行可）。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except Exception:
+            return []
+    if isinstance(raw, dict):
+        raw = [raw]
+    if not isinstance(raw, list):
+        return []
+    lines = []
+    for d in raw[:12]:
+        if not isinstance(d, dict):
+            continue
+        text = str(d.get("text", "")).strip()[:500]
+        if not text:
+            continue
+        start = (_clean_seconds(d.get("start"))
+                 if d.get("start") not in (None, "") else None)
+        if start is not None and start < 0:
+            start = None
+        entry = {"speaker": str(d.get("speaker", "")).strip()[:80],
+                 "voice": str(d.get("voice", "")).strip()[:160],
+                 "start": start, "text": text}
+        if d.get("cut"):
+            entry["cut"] = d["cut"]
+        lines.append(entry)
+    return lines
+
+def _dialogue_key(line):
+    return (str(line.get("speaker", "")).strip().lower() or "main character")
+
+def dialogue_speaker_map(lines):
+    """話者の初出順に S1, S2, ... を割り振る（同一話者は同じID）。"""
+    smap = {}
+    for line in lines or []:
+        k = _dialogue_key(line)
+        if k not in smap:
+            smap[k] = f"S{len(smap) + 1}"
+    return smap
+
+def dialogue_sentence(line, speaker_map=None):
+    """公式形式: The {話者} with {声の説明} (S1) says: <d>[Japanese] セリフ</d>"""
+    speaker = str(line.get("speaker", "")).strip().rstrip(".。") or "main character"
+    speaker = re.sub(r"^(?i:the)\s+", "", speaker)
+    voice = str(line.get("voice", "")).strip().rstrip(".。")
+    if voice and "voice" not in voice.lower() and "声" not in voice:
+        voice += " voice"
+    sid = (speaker_map or {}).get(_dialogue_key(line), "S1")
+    text = str(line.get("text", "")).strip()
+    text = re.sub(r"</?d>", "", text)  # タグ破壊だけ防ぐ。本文は改変しない
+    who = f"The {speaker}" + (f" with {voice}" if voice else "")
+    return f"{who} ({sid}) says: <d>[Japanese] {text}</d>."
+
+def cut_dialogue_lines(cuts, seconds):
+    """絵コンテ各カットのセリフを、絶対開始秒付きのセリフ行へ変換する。"""
+    if not cuts:
+        return []
+    ranges = storyboard_ranges(cuts, seconds)
+    out = []
+    for i, (c, (a, b)) in enumerate(zip(cuts, ranges), 1):
+        if not str(c.get("dialogue") or c.get("line") or "").strip():
+            continue
+        off = c.get("dialogue_start") or 0
+        out.append({"speaker": c.get("speaker", ""), "voice": c.get("voice", ""),
+                    "start": round(min(max(a + off, a), max(a, b - 0.1)), 2),
+                    "text": c.get("dialogue") or c.get("line") or "", "cut": i})
+    return out
+
+def strip_dialogue(text):
+    """既存の <d> セリフ文を外す（再挿入の重複防止・Ollamaの創作セリフ除去）。"""
+    out = re.sub(r"(?:At \d+(?:\.\d+)?s,\s*)?The [^\n<>]*?\(S\d+\) says:\s*"
+                 r"<d>.*?</d>\s*\.?", "", text or "", flags=re.S)
+    out = re.sub(r"[^\n<>]*?<d>.*?</d>\s*\.?", "", out, flags=re.S)
+    out = re.sub(r"[ \t]{2,}", " ", out)
+    out = re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+_DIALOGUE_BOUNDARIES = ("\noverall_soundscape:", "\nnon_diegetic_music:",
+                        "\nCAMERA:", "\nCINEMA EXECUTION", "\nEFFECTS:",
+                        "\nSTABILITY GUARD", "\nAUDIO:")
+
+def _segment_spans(text, storyboard_boundary=True):
+    """時間区間ヘッダ（0-3s: / Cut 1 (0-2.6s): / [0s-3s]）の範囲一覧。"""
+    heads = []
+    for m in re.finditer(r"(Cut \d+ \()?(\d+(?:\.\d+)?)\s*-\s*"
+                         r"(\d+(?:\.\d+)?)s(\)|\])?\s*:", text):
+        line_start = text.rfind("\n", 0, m.start()) + 1
+        if text[line_start:m.start()].strip().upper().startswith(
+                ("EFFECTS", "CAMERA", "CINEMA", "STABILITY")):
+            continue
+        heads.append({"start": m.start(), "header_end": m.end(),
+                      "a": float(m.group(2)), "b": float(m.group(3)),
+                      "kind": "cut" if m.group(1) else "seg"})
+    for m in re.finditer(r"\[(\d+(?:\.\d+)?)s\s*-\s*(\d+(?:\.\d+)?)s\]", text):
+        heads.append({"start": m.start(), "header_end": m.end(),
+                      "a": float(m.group(1)), "b": float(m.group(2)),
+                      "kind": "seg"})
+    heads.sort(key=lambda h: h["start"])
+    bounds = list(_DIALOGUE_BOUNDARIES)
+    if storyboard_boundary:
+        bounds.append("\nSTORYBOARD SEQUENCE")
+    for i, h in enumerate(heads):
+        end = heads[i + 1]["start"] if i + 1 < len(heads) else len(text)
+        for bnd in bounds:
+            j = text.find(bnd, h["start"])
+            if j != -1:
+                end = min(end, j)
+        if h["kind"] == "cut":
+            # 絵コンテのカットは1行。行末へ入れて後続の注意書きと混ぜない
+            nl = text.find("\n", h["start"])
+            if nl != -1:
+                end = min(end, nl)
+        h["end"] = end
+    return heads
+
+def apply_dialogue(prompt_text, lines, seconds=None, speaker_map=None,
+                   sfx_audio=True, storyboard_boundary=True):
+    """セリフを公式形式で該当時間区間／カットへ確定挿入する。
+    既存 <d> 文は先に外すので何度適用しても重複しない。
+    overall_soundscape にはセリフ本文を重複させない（行ごと差し替え）。"""
+    lines = _clean_dialogue(lines)
+    if not lines:
+        return prompt_text
+    if speaker_map is None:
+        speaker_map = dialogue_speaker_map(lines)
+    text = strip_dialogue(prompt_text)
+    spans = _segment_spans(text, storyboard_boundary)
+    inserts = []  # (位置, 順序, 文字列)
+    for idx, line in enumerate(lines):
+        sent = dialogue_sentence(line, speaker_map)
+        start = line.get("start")
+        pos = None
+        if start is not None:
+            cands = [h for h in spans if h["a"] <= start < h["b"]
+                     or (start == h["b"] and h is spans[-1])]
+            if cands:
+                # 該当カット優先、次に狭い区間
+                cands.sort(key=lambda h: (h["kind"] != "cut", h["b"] - h["a"]))
+                # 区間開始付近のセリフは区間の頭へ入れる（末尾だと発話が
+                # 区間終わりへ寄る実測があったため）。途中開始は区間末尾。
+                if start - cands[0]["a"] <= 0.51 and cands[0]["kind"] != "cut":
+                    pos = cands[0]["header_end"]
+                else:
+                    pos = cands[0]["end"]
+                # カット開始ちょうどのセリフはカット区間自体が時刻を示す
+                if not (line.get("cut") and cands[0]["kind"] == "cut"
+                        and abs(cands[0]["a"] - start) < 0.01):
+                    sent = f"At {start:g}s, " + sent
+        if pos is None:
+            # 開始秒なし／該当区間なし: soundscape 等の境界の直前へ段落で入れる
+            pos = len(text)
+            for bnd in _DIALOGUE_BOUNDARIES:
+                j = text.find(bnd)
+                if j != -1:
+                    pos = min(pos, j)
+            if storyboard_boundary:
+                j = text.find("\nSTORYBOARD SEQUENCE")
+                if j != -1:
+                    pos = min(pos, j)
+            if start is not None:
+                sent = f"At {start:g}s, " + sent
+            inserts.append((pos, start or 0, idx, "\n\n" + sent + "\n"))
+        else:
+            inserts.append((pos, start or 0, idx, " " + sent))
+    # 同じ位置では開始秒順に並ぶよう、後ろから入れる
+    for pos, _st, idx, chunk in sorted(inserts, reverse=True):
+        head = text[:pos].rstrip()
+        tail = text[pos:]
+        if chunk.startswith(" ") and head and not head.endswith(
+                (".", "!", "?", "。", "！", "？", ":")):
+            chunk = ". " + chunk.lstrip()
+        if chunk.rstrip().endswith(".") and tail.startswith(". "):
+            tail = tail[1:]
+        sep = tail[:len(tail) - len(tail.lstrip("\n"))]
+        if sep and not chunk.endswith("\n"):
+            chunk += sep
+        text = head + chunk + tail[len(sep):]
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if "overall_soundscape:" in text:
+        text = re.sub(r"(?m)^overall_soundscape:.*$",
+                      "overall_soundscape: " +
+                      audio_soundscape(True, sfx_audio, has_dialogue=True),
+                      text, count=1)
+    return text
+
+def _project_dir(pid):
+    if not pid or not re.fullmatch(r"[a-f0-9]{32}", str(pid)):
+        return None
+    return PROJECTS_DIR / pid
+
+def load_project(pid):
+    d = _project_dir(pid)
+    if not d or not (d / "project.json").exists():
+        return None
+    try:
+        return json.loads((d / "project.json").read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+def _fmt_ts(ts):
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(float(ts)))
+    except Exception:
+        return str(ts)
+
+def build_project_report(proj):
+    st = proj.get("state") or {}
+    lines = [f"# Tela プロジェクトレポート: {proj.get('name') or '(無題)'}", "",
+             f"- プロジェクトID: `{proj.get('id')}`",
+             f"- 作成: {_fmt_ts(proj.get('created'))} / 更新: {_fmt_ts(proj.get('updated'))}",
+             "", "## 再現手順",
+             "1. Tela Generation Console でこのプロジェクトを読み込む",
+             "2. 設定・プロンプト・シネマ指定・絵コンテ・画像が復元される",
+             "3. 同じシードのまま「生成する」を押す（同一条件で再生成）",
+             "", "## 設定",
+             f"- モード: {st.get('mode')} / サイズ: {st.get('size')} / 秒数: {st.get('seconds')} / シード: {st.get('seed')}",
+             f"- 音声: {'ON' if st.get('voice_audio') or st.get('dialogue') else 'OFF'} / 効果音: {'ON' if st.get('sfx_audio') else 'OFF'}",
+             f"- シネマモード: {'ON' if st.get('cinema_mode') else 'OFF'}",
+             "- VRAM予算: 8GB固定",
+             f"- 変換モデル(Ollama): {st.get('ollama_model') or '(未指定)'}",
+             f"- 保存先フォルダ: {st.get('save_dir') or '(なし)'}",
+             "", "## 日本語指示（idea）", "", st.get("idea") or "(なし)",
+             "", "## ユーザープロンプト（シネマ指定適用前）", "",
+             "```text", st.get("prompt") or "(なし)", "```",
+             "", "## シネマ指定", "",
+             "```json", json.dumps(st.get("camera") or {}, ensure_ascii=False, indent=1), "```"]
+    dlg = st.get("dialogue") or []
+    if dlg:
+        lines += ["", "## セリフ（日本語・公式形式で確定挿入）", "",
+                  "| 話者 | 声の説明 | 開始秒 | セリフ |", "|---|---|---|---|"]
+        for d in dlg:
+            txt = str(d.get("text", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {d.get('speaker') or 'main character'} | "
+                         f"{d.get('voice') or '-'} | "
+                         f"{d.get('start') if d.get('start') is not None else '自動'} | {txt} |")
+    cuts = (st.get("storyboard") or {}).get("cuts") or []
+    if cuts:
+        lines += ["", "## 絵コンテ", "",
+                  "| # | 秒数 | 画像 | 説明 | セリフ |", "|---|---|---|---|---|"]
+        for i, c in enumerate(cuts, 1):
+            desc = str(c.get("desc", "")).replace("|", "\\|").replace("\n", " ")
+            line = str(c.get("line", "")).replace("|", "\\|").replace("\n", " ")
+            lines.append(f"| {i} | {c.get('dur') or '自動'} | {c.get('image') or '-'} | {desc} | {line or '-'} |")
+    assets = proj.get("assets") or {}
+    if assets:
+        lines += ["", "## 画像素材（SHA256）", ""]
+        def _asset_line(role, name):
+            meta = (proj.get("asset_meta") or {}).get(name) or {}
+            lines.append(f"- {role}: `{name}` ({meta.get('bytes', '?')} bytes, sha256 `{meta.get('sha256', '?')}`)")
+        for role in ("in_frame", "out_frame"):
+            if assets.get(role):
+                _asset_line(role, assets[role])
+        for i, name in enumerate(assets.get("refs") or [], 1):
+            _asset_line(f"参照{i}", name)
+        for i, name in enumerate(assets.get("storyboard") or [], 1):
+            if name:
+                _asset_line(f"絵コンテ{i}", name)
+    results = proj.get("results") or []
+    lines += ["", "## 生成結果", ""]
+    if not results:
+        lines.append("(まだ生成結果なし)")
+    for r in results:
+        lines += [f"### ジョブ `{r.get('job_id')}` — {r.get('status')}",
+                  f"- 投入: {_fmt_ts(r.get('created'))} / 経過: {r.get('elapsed')}秒 / サイズ: {r.get('size_bytes')} bytes",
+                  f"- 出力: {r.get('saved_path') or r.get('output') or '(未完成)'}",
+                  f"- 設定: {r.get('size')} / {r.get('seconds')}秒 / seed {r.get('seed')} / mode {r.get('mode')}",
+                  (f"- QCフィードバック再生成: 元ジョブ `{r['qc_feedback'].get('from_job')}` "
+                   f"QCスコア {r['qc_feedback'].get('score')} / 修正方向: "
+                   f"{'、'.join(r['qc_feedback'].get('fixes') or []) or 'なし'}"
+                   if r.get("qc_feedback") else "- QCフィードバック再生成: なし"),
+                  "", "最終プロンプト（シネマ指定適用後）:", "",
+                  "```text", r.get("final_prompt") or "(なし)", "```", ""]
+    lines += ["## 注意",
+              "- 同一シード・同一設定でも、モデル/エンジン版数が変わると結果は完全一致しない場合がある",
+              "- 画像素材のSHA256が一致していれば、入力素材は同一と確認できる", ""]
+    return "\n".join(lines)
+
+def save_project_files(proj):
+    d = _project_dir(proj["id"]); d.mkdir(parents=True, exist_ok=True)
+    proj["updated"] = time.time()
+    (d / "project.json").write_text(
+        json.dumps(proj, ensure_ascii=False, indent=1), encoding="utf-8")
+    (d / "report.md").write_text(build_project_report(proj), encoding="utf-8")
+
+def update_project_result(job):
+    """ジョブ状態をプロジェクトへ記録し、レポートを更新する。"""
+    pid = job.get("project_id")
+    if not pid:
+        return
+    try:
+        proj = load_project(pid)
+        if not proj:
+            return
+        entry = {"job_id": job["id"], "status": job.get("status"),
+                 "created": job.get("created"), "elapsed": job.get("elapsed"),
+                 "size_bytes": job.get("size_bytes"),
+                 "saved_path": job.get("saved_path"),
+                 "output": f"jobs/{job['id']}/output{job.get('out_ext') or '.mp4'}",
+                 "size": job.get("size"), "seconds": job.get("seconds"),
+                 "seed": job.get("seed"), "mode": job.get("mode"),
+                 "qc_feedback": job.get("qc_feedback"),
+                 "final_prompt": job.get("prompt"), "error": job.get("error")}
+        results = [r for r in (proj.get("results") or [])
+                   if r.get("job_id") != job["id"]]
+        results.append(entry)
+        proj["results"] = results[-20:]
+        save_project_files(proj)
     except Exception:
         pass
 
@@ -217,32 +871,41 @@ def system_metrics():
     now = time.time()
     if _sys_cache["value"] is not None and now - _sys_cache["at"] < 1:
         return _sys_cache["value"]
-    gpu = None
+    gpu = None; gpus = []
     if MOCK:
         t = now % 60
-        gpu = {"percent": round(55 + 40 * math.sin(t / 6)),
-               "vram_used_gb": 9.4, "vram_total_gb": 12.3,
-               "vram_percent": 76, "temp": 52, "name": "MOCK GPU"}
+        gpus = [{"index": 0, "name": "NVIDIA GeForce RTX 4070 Ti",
+                 "percent": round(55 + 40 * math.sin(t / 6)),
+                 "vram_used_gb": 9.4, "vram_total_gb": 12.3,
+                 "vram_percent": 76, "temp": 52},
+                {"index": 1, "name": "NVIDIA GeForce RTX 3060",
+                 "percent": round(20 + 15 * math.sin(t / 7 + 2)),
+                 "vram_used_gb": 3.1, "vram_total_gb": 12.0,
+                 "vram_percent": 26, "temp": 44}]
+        gpu = gpus[0]
         cpu = round(35 + 25 * math.sin(t / 9 + 1))
         ram = {"used_gb": 21.5, "total_gb": 64.0, "percent": 34}
     else:
         try:
             out = subprocess.run(
                 ["nvidia-smi",
-                 "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+                 "--query-gpu=index,name,utilization.gpu,memory.used,memory.total,temperature.gpu",
                  "--format=csv,noheader,nounits"],
                 capture_output=True, text=True, timeout=5).stdout.strip()
-            f = [x.strip() for x in out.splitlines()[0].split(",")]
-            used, total = float(f[2]) / 1024, float(f[3]) / 1024
-            gpu = {"name": f[0], "percent": round(float(f[1])),
-                   "vram_used_gb": round(used, 1),
-                   "vram_total_gb": round(total, 1),
-                   "vram_percent": round(used / total * 100) if total else None,
-                   "temp": round(float(f[4]))}
+            for line in out.splitlines():
+                f = [x.strip() for x in line.split(",")]
+                used, total = float(f[3]) / 1024, float(f[4]) / 1024
+                gpus.append({"index": int(f[0]), "name": f[1],
+                             "percent": round(float(f[2])),
+                             "vram_used_gb": round(used, 1),
+                             "vram_total_gb": round(total, 1),
+                             "vram_percent": round(used / total * 100) if total else None,
+                             "temp": round(float(f[5]))})
+            gpu = gpus[0] if gpus else None
         except Exception:
-            gpu = None
+            gpu = None; gpus = []
         cpu, ram = _cpu_ram()
-    value = {"gpu": gpu, "cpu_percent": cpu, "ram": ram}
+    value = {"gpu": gpu, "gpus": gpus, "cpu_percent": cpu, "ram": ram}
     _sys_cache.update(at=now, value=value)
     return value
 
@@ -455,6 +1118,11 @@ Other rules:
   the subject clearly visible and unbroken.
 - One continuous shot with no cuts unless the user asks for cuts or multiple shots.
 - No text, subtitles, captions, logos or watermarks unless the user asks for them.
+- Dialogue: exact spoken lines are inserted deterministically AFTER your
+  conversion in the official format. NEVER write spoken words, quoted speech
+  or <d> tags yourself. When the inputs say a character speaks at a given
+  time, stage that moment so the face and mouth are clearly visible with
+  natural lip movement, and describe the speaking action without the words.
 - Length: about 180-320 words, scaled to the duration. Concrete visual detail.
 - Before outputting, silently check: character in the opening sentence and at 0s;
   every verb's subject is the character; reference roles named; transformation
@@ -482,6 +1150,10 @@ def _expand_problems(text, has_first, ref_count, has_last=False):
         if "face" not in low or "body proportion" not in low:
             problems.append("identity lock missing: state the same face and same "
                             "body proportions as the reference throughout")
+    if "<d>" in text:
+        problems.append("do not write dialogue text or <d> tags; exact lines "
+                        "are inserted after conversion - stage the speaking "
+                        "moment (face/mouth visible, lip movement) without words")
     if ref_count and not has_first and not has_last:
         for header in ("subject_definitions:", "summary:", "retention_analysis:",
                        "detailed_description:", "overall_soundscape:",
@@ -981,7 +1653,12 @@ def _merge_assigned_effect_times(text, camera):
     return merged
 
 def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
-                  voice_audio=True, sfx_audio=True, camera=None):
+                  voice_audio=True, sfx_audio=True, camera=None,
+                  dialogue=None, cut_dialogue=None, speaker_map=None):
+    dialogue = _clean_dialogue(dialogue)
+    cut_dialogue = _clean_dialogue(cut_dialogue)
+    if dialogue or cut_dialogue:
+        voice_audio = True  # セリフがあれば音声は自動ON
     models = ensure_ollama()
     if model not in models:
         raise RuntimeError(f"モデル {model} がPCに無い。入っているもの: {', '.join(models)}")
@@ -991,9 +1668,23 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
     inputs.append("last-frame image: provided (exact ending frame)"
                   if has_last else "last-frame image: none")
     inputs.append(f"reference images: {ref_count} (first = main character <Picture 1> with identity lock: same face, hair length, body proportions; later ones = outfit/accessory/prop roles in upload order; character visible from 0s)")
+    if dialogue or cut_dialogue:
+        # セリフ本文は Ollama へ渡さない。話者と時刻だけ渡して口元の演出をさせる。
+        staging = []
+        for d in dialogue + cut_dialogue:
+            when = (f"at {d['start']:g}s" if d.get("start") is not None
+                    else "at a natural moment")
+            who = d.get("speaker") or "the main character"
+            staging.append(f"{who} speaks one short Japanese line {when}")
+        inputs.append("dialogue staging (exact lines are inserted after your "
+                      "conversion; do NOT write any spoken words, quotes or "
+                      "<d> tags): " + "; ".join(staging) +
+                      ". At each speaking moment keep the speaker's face and "
+                      "mouth clearly visible with natural lip movement.")
     if voice_audio and sfx_audio:
         inputs.append("audio: voice ON, sound effects ON - include natural dialogue/voice "
-                      "only if the idea asks for speech (keep any exact spoken line verbatim), "
+                      "only if the idea asks for speech (never write the exact spoken "
+                      "words; they are inserted after conversion), "
                       "plus scene-matched sound effects and ambient sound")
     elif voice_audio:
         inputs.append("audio: voice ON, sound effects OFF - dialogue/voice only; "
@@ -1047,7 +1738,13 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
              ". The main character must be visible from the first frame, be the "
              "subject of every action verb, wear/use the reference items, and stay "
              "the same person through any transformation. Output ONLY the prompt."}]
-    return apply_camera_directive(text, _merge_assigned_effect_times(text, camera), seconds), round(time.time() - t0, 1)
+    text = apply_camera_directive(text, _merge_assigned_effect_times(text, camera), seconds)
+    if dialogue:
+        text = apply_dialogue(text, dialogue, seconds,
+                              speaker_map=speaker_map, sfx_audio=sfx_audio)
+    elif cut_dialogue:
+        text = strip_dialogue(text)  # カット側セリフは絵コンテブロックへ入る
+    return text, round(time.time() - t0, 1)
 
 
 IDENTITY_LOCK = (
@@ -1058,8 +1755,15 @@ IDENTITY_LOCK = (
     "must not morph into a different person, and age appearance must not change. "
     "Only the pose, expression and camera may change; identity never changes.")
 
-def audio_soundscape(voice_audio, sfx_audio):
-    """チェック状態ごとの overall_soundscape 文。"""
+def audio_soundscape(voice_audio, sfx_audio, has_dialogue=False):
+    """チェック状態ごとの overall_soundscape 文。
+    セリフ本文はここへ重複させない（本文は detailed_description 側のみ）。"""
+    if has_dialogue and voice_audio and sfx_audio:
+        return ("Clear synchronized Japanese speech with matching lip "
+                "movement, plus scene-matched sound effects and ambient sound.")
+    if has_dialogue and voice_audio:
+        return ("Clear synchronized Japanese speech with matching lip "
+                "movement only. No sound effects, no ambient noise and no music.")
     if voice_audio and sfx_audio:
         return ("Natural synchronized dialogue/voice when the scene calls for speech, "
                 "plus scene-matched sound effects and ambient sound.")
@@ -1071,10 +1775,10 @@ def audio_soundscape(voice_audio, sfx_audio):
                 "sound effects and ambient sound. No music.")
     return "Silent. No dialogue, no voice, no sound effects, no ambient sound, no music."
 
-def apply_audio_directive(prompt_text, voice_audio, sfx_audio):
+def apply_audio_directive(prompt_text, voice_audio, sfx_audio, has_dialogue=False):
     """生成直前に音声/効果音チェックをプロンプトへ確定反映する。
     6セクション形式なら overall_soundscape を差し替え、それ以外は末尾に付ける。"""
-    line = audio_soundscape(voice_audio, sfx_audio)
+    line = audio_soundscape(voice_audio, sfx_audio, has_dialogue)
     if "overall_soundscape:" in prompt_text:
         out = re.sub(r"(?m)^overall_soundscape:.*$",
                      "overall_soundscape: " + line, prompt_text, count=1)
@@ -1211,6 +1915,8 @@ def run_upscale(job, jdir):
     def cugan(inp, outp):
         cmd = [str(exe), "-i", str(inp), "-o", str(outp),
                "-s", str(scale), "-n", "-1", "-m", str(models)]
+        if clean_gpu_device(job.get("gpu_device")) is not None:
+            cmd += ["-g", str(job["gpu_device"])]
         r = subprocess.run(cmd, capture_output=True, text=True,
                            timeout=3600, cwd=str(exe.parent))
         if r.returncode != 0:
@@ -1246,10 +1952,16 @@ def run_upscale(job, jdir):
     job["stage"] = "アップスケール中"
     proc = subprocess.Popen(
         [str(exe), "-i", str(frames_in), "-o", str(frames_out),
-         "-s", str(scale), "-n", "-1", "-m", str(models)],
+         "-s", str(scale), "-n", "-1", "-m", str(models)]
+        + (["-g", str(job["gpu_device"])]
+           if clean_gpu_device(job.get("gpu_device")) is not None else []),
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         text=True, cwd=str(exe.parent))
+    running_procs[job["id"]] = proc
     while proc.poll() is None:
+        if _job_deleted(job):
+            _kill_proc_tree(proc)
+            raise RuntimeError("削除されたジョブ")
         done = len(list(frames_out.glob("*.png")))
         job["percent"] = max(job["percent"], 15 + done / total * 65)
         _status_cache["at"] = 0
@@ -1295,6 +2007,8 @@ def run_job(job):
         try:
             if not MOCK:
                 while comfy_busy() or tela_pids() or expanding["count"]:
+                    if _job_deleted(job):
+                        raise RuntimeError("削除されたジョブ")
                     job["stage"] = "外部生成待ち"
                     _status_cache["at"] = 0
                     time.sleep(5)
@@ -1308,7 +2022,11 @@ def run_job(job):
             job["error"] = str(e)
         finally:
             job["elapsed"] = round(time.time() - job.get("started", time.time()), 1)
-            _save_meta(job)
+            running_procs.pop(job["id"], None)
+            if _job_deleted(job):
+                shutil.rmtree(jdir, ignore_errors=True)
+            else:
+                _save_meta(job); update_project_result(job)
             _status_cache["at"] = 0
         return
     prompt_text = job["prompt"]
@@ -1328,13 +2046,26 @@ def run_job(job):
         job["log"].append("人物固定文を補ったにゃん（顔・髪の長さ・体型）")
     voice_audio = job.get("voice_audio", True)
     sfx_audio = job.get("sfx_audio", True)
+    sb_cuts = (job.get("storyboard") or {}).get("cuts") or []
+    all_dialogue = (list(job.get("dialogue") or []) +
+                    cut_dialogue_lines(sb_cuts, job.get("seconds")))
+    if all_dialogue:
+        voice_audio = True  # セリフがあれば音声は自動ON
+        prompt_text = apply_dialogue(prompt_text, all_dialogue,
+                                     job.get("seconds"), sfx_audio=sfx_audio)
+        job["log"].append(f"セリフ{len(all_dialogue)}行を公式形式で確定挿入"
+                          "（音声ON自動）")
     if job.get("mode") != "v2v":
         # V2Vは build_v2v_prompt 側で soundscape に反映済み
-        prompt_text = apply_audio_directive(prompt_text, voice_audio, sfx_audio)
+        prompt_text = apply_audio_directive(prompt_text, voice_audio, sfx_audio,
+                                            has_dialogue=bool(all_dialogue))
     job["log"].append(
         f"音声設定: 音声={'ON' if voice_audio else 'OFF'} / "
         f"効果音={'ON' if sfx_audio else 'OFF'}"
         + ("（両方OFF=無音 --audio none）" if not voice_audio and not sfx_audio else ""))
+    vram_budget = "8gb"
+    job["vram_budget"] = vram_budget
+    job["log"].append(f"VRAM予算: {vram_budget}（8GB固定）")
     prompt_file = jdir / "prompt.txt"; prompt_file.write_text(prompt_text, encoding="utf-8")
     out = jdir / "output.mp4"
     job["status"] = "running"; job["started"] = time.time()
@@ -1342,6 +2073,8 @@ def run_job(job):
     try:
         if MOCK:
             for i, (pct, stage) in enumerate([(8,"プロンプト解析中"),(35,"モデル読込完了・生成中"),(60,"生成中"),(90,"デコード中")]):
+                if _job_deleted(job):
+                    raise RuntimeError("削除されたジョブ")
                 job["percent"] = pct; job["stage"] = stage
                 job["log"].append(f"mock {pct}%"); time.sleep(0.4)
             out.write_bytes(b"\x00\x00\x00\x18ftypmp42mock")
@@ -1350,6 +2083,8 @@ def run_job(job):
             # キュー投入は生成中でも受け付け、順番が来たらここで待機する。
             waited = False
             while True:
+                if _job_deleted(job):
+                    raise RuntimeError("削除されたジョブ")
                 busy = comfy_busy()
                 external = tela_pids()
                 if not busy and not external and expanding["count"] == 0:
@@ -1417,16 +2152,26 @@ def run_job(job):
                          else "generate")
             cmd += ["--size", job["size"], "--frames", str(job["frames"]),
                    "--seed", str(job["seed"]), "--audio", audio,
-                   "--vram-budget", "8gb", "--preview", "off", "--offline",
+                   "--vram-budget", vram_budget, "--preview", "off", "--offline",
                    "--prompt", "@" + str(prompt_file), "-o", str(out)]
             job["log"].append("mode=" + mode)
             env = dict(os.environ, TELA_MODELS=MODELS, TELA_FFMPEG=FFMPEG, TELA_FFPROBE=FFPROBE, TELA_OVERWRITE="1")
+            gpu_dev = clean_gpu_device(job.get("gpu_device"))
+            if gpu_dev is not None:
+                # tela renderに--deviceは無い（doctor/quantizeのみ）ため、
+                # CUDA標準の可視デバイス指定で選択GPUだけを見せる。
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_dev)
+                env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+                job["log"].append(f"GPU選択: device {gpu_dev}（CUDA_VISIBLE_DEVICES）")
             unload_ollama(job)
             free_comfy_models(job)
             job["log"].append("tela render 開始")
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                     env=env, cwd=str(jdir))
             job["pid"] = proc.pid
+            running_procs[job["id"]] = proc
+            if _job_deleted(job):
+                _kill_proc_tree(proc)
             buf = b""
             while True:
                 chunk = proc.stdout.read(4096)
@@ -1450,7 +2195,11 @@ def run_job(job):
         job["status"] = "error"; job["stage"] = "エラー"; job["error"] = str(e)
     finally:
         job["elapsed"] = round(time.time() - job.get("started", time.time()), 1)
-        _save_meta(job)
+        running_procs.pop(job["id"], None)
+        if _job_deleted(job):
+            shutil.rmtree(jdir, ignore_errors=True)
+        else:
+            _save_meta(job); update_project_result(job)
         _status_cache["at"] = 0
 
 def dispatcher():
@@ -1475,6 +2224,355 @@ def dispatcher():
                 running["id"] = None
             queue_cond.notify_all()
         _status_cache["at"] = 0
+
+
+# ===== v39: 完成動画 自動QC (無料/ローカル, GPU不使用, 8GB配慮) =====
+# ffprobe で尺/解像度/fps/音声、ffmpeg で 2fps・160px へ落とした
+# フレーム列を純Python解析。黒フレーム/静止/急変/ぼけ/肌色領域の急変
+# (顔・手候補)/高周波ノイズ急増(文字・溶け候補)/中央物体の変形候補を
+# 「候補」としてスコア化する。断定ではなく目視確認の入口。
+_qc_cache = {}
+_qc_lock = threading.Lock()
+
+def _qc_probe(path):
+    exe = FFPROBE if Path(FFPROBE).exists() else (shutil.which("ffprobe") or FFPROBE)
+    try:
+        r = subprocess.run([exe, "-v", "quiet", "-print_format", "json",
+                            "-show_format", "-show_streams", str(path)],
+                           capture_output=True, text=True, timeout=30)
+        d = json.loads(r.stdout or "{}")
+    except Exception:
+        d = {}
+    v = next((s for s in d.get("streams", []) if s.get("codec_type") == "video"), {})
+    a = next((s for s in d.get("streams", []) if s.get("codec_type") == "audio"), None)
+    fps = 0.0
+    try:
+        n, dn = (v.get("avg_frame_rate") or "0/1").split("/")
+        fps = float(n) / float(dn) if float(dn) else 0.0
+    except Exception:
+        pass
+    return {"duration": round(float(d.get("format", {}).get("duration") or 0), 3),
+            "width": v.get("width"), "height": v.get("height"),
+            "fps": round(fps, 2), "frames": v.get("nb_frames"),
+            "vcodec": v.get("codec_name"), "has_audio": bool(a),
+            "acodec": a.get("codec_name") if a else None,
+            "size_bytes": Path(path).stat().st_size if Path(path).exists() else 0}
+
+def _qc_frames(path, fps=2, w=160):
+    """160px幅 rgb24 フレーム列を返す (メモリ軽量: 15秒で30枚×約43KB)。"""
+    exe = FFMPEG if Path(FFMPEG).exists() else (shutil.which("ffmpeg") or FFMPEG)
+    # 高さは偶数へ丸めて取得後に実寸を逆算する
+    vf = f"fps={fps},scale={w}:-2"
+    try:
+        r = subprocess.run([exe, "-v", "quiet", "-i", str(path), "-vf", vf,
+                            "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
+                           capture_output=True, timeout=120)
+        raw = r.stdout
+    except Exception:
+        return [], w, 0
+    # 16:9想定で高さ推定し、割り切れる高さを探す
+    for h in (90, 88, 92, 120, 180, 240, 86, 94):
+        fs = w * h * 3
+        if fs and len(raw) % fs == 0 and len(raw) >= fs:
+            return [raw[i:i+fs] for i in range(0, len(raw), fs)], w, h
+    return [], w, 0
+
+def _qc_analyze(path):
+    meta = _qc_probe(path)
+    frames, w, h = _qc_frames(path)
+    issues = []   # {t, kind, label, severity 1-3, detail}
+    series = []
+    prev = None
+    hist = []  # v55: 直近サンプル (意図したズーム/アクションの誤検出低減用)
+    for idx, fr in enumerate(frames):
+        t = round(idx * 0.5, 1)
+        n = w * h
+        lum = [0.0] * n
+        skin = 0; sat_sum = 0.0
+        for i in range(n):
+            r, g, b = fr[i*3], fr[i*3+1], fr[i*3+2]
+            lum[i] = 0.299*r + 0.587*g + 0.114*b
+            mx, mn = max(r, g, b), min(r, g, b)
+            sat_sum += (mx - mn)
+            # 肌色候補 (顔・手): R>G>B, 赤み優勢, 中明度
+            if r > 110 and 55 < g < 195 and b < 180 and r > g > b and (r - b) > 48 and (r - g) > 18 and mx - mn > 42:
+                skin += 1
+        mean_lum = sum(lum) / n
+        dark_ratio = sum(1 for x in lum if x < 16) / n
+        # エッジ量 (水平勾配) と高周波 (隣接差の符号反転近似)
+        edge = 0.0; hf = 0
+        for y in range(h):
+            base = y * w
+            for x in range(1, w):
+                d = abs(lum[base+x] - lum[base+x-1])
+                edge += d
+                if d > 42:
+                    hf += 1
+        edge_mean = edge / n
+        hf_ratio = hf / n
+        diff = None; hist_diff = None
+        if prev is not None:
+            diff = sum(abs(a-b) for a, b in zip(lum, prev["lum"])) / n
+            hist_diff = abs(mean_lum - prev["mean_lum"])
+        cur = {"t": t, "mean_lum": round(mean_lum, 1), "dark": round(dark_ratio, 3),
+               "edge": round(edge_mean, 2), "hf": round(hf_ratio, 4),
+               "skin": round(skin / n, 4), "sat": round(sat_sum / n, 1),
+               "diff": round(diff, 2) if diff is not None else None}
+        series.append(cur)
+        # --- 判定 ---
+        if dark_ratio > 0.92:
+            issues.append({"t": t, "kind": "black", "label": "黒フレーム候補",
+                           "severity": 3, "detail": f"暗部{dark_ratio:.0%}"})
+        elif mean_lum < 18:
+            issues.append({"t": t, "kind": "dark", "label": "極端に暗い候補",
+                           "severity": 2, "detail": f"平均輝度{mean_lum:.0f}"})
+        if prev is not None and diff is not None:
+            if diff < 0.35 and mean_lum > 18:
+                issues.append({"t": t, "kind": "freeze", "label": "静止・フリーズ候補",
+                               "severity": 2, "detail": f"前フレーム差{diff:.2f}"})
+            # v55: アクション/アニメで常時差分が大きい動画は基準を上げる
+            # (絶対値だけでなく直近中央値からの跳ね上がりで判定)
+            past_diffs = sorted(x["diff"] for x in hist[-8:] if x.get("diff") is not None)
+            base_diff = past_diffs[len(past_diffs)//2] if past_diffs else 0
+            if len(past_diffs) >= 2 and diff > 34 and diff > base_diff * 1.6 + 10:  # v58: 冒頭の動き出しは急変にしない
+                issues.append({"t": t, "kind": "jump", "label": "急変・カット/崩れ候補",
+                               "severity": 2, "detail": f"前フレーム差{diff:.1f}（通常{base_diff:.0f}）"})
+            # 肌色領域の急変 = 顔/手の出現・消失・溶け候補
+            sd = abs(cur["skin"] - prev["skin"])
+            # v55: 肌色が数サンプルかけてなだらかに増減する意図した
+            # ズームイン/アウトは急変とみなさない (前回変化が今回の
+            # 35%以上あり同方向なら漸進的と判定)。1ステップで跳ねる
+            # 場合だけ拾う。
+            prev_sd = (prev["skin"] - hist[-2]["skin"]) if len(hist) >= 2 else 0
+            cur_sd = cur["skin"] - prev["skin"]
+            gradual = (prev_sd * cur_sd > 0 and abs(prev_sd) >= abs(cur_sd) * 0.35
+                       and sd <= 0.16)
+            if sd > 0.055 and max(cur["skin"], prev["skin"]) > 0.03 and not gradual:
+                issues.append({"t": t, "kind": "skin_jump",
+                               "label": "顔・手まわり急変候補",
+                               "severity": 1,
+                               "detail": f"肌色領域 {prev['skin']:.1%}→{cur['skin']:.1%}"})
+            # 高周波の急増 = 疑似文字・溶け・ノイズ候補
+            if cur["hf"] > 0.034 and cur["hf"] > prev["hf"] * 2.2 + 0.008:
+                issues.append({"t": t, "kind": "hf_spike",
+                               "label": "文字崩れ・溶け候補",
+                               "severity": 2,
+                               "detail": f"高周波 {prev['hf']:.1%}→{cur['hf']:.1%}"})
+            # エッジ量の急落 = ぼけ・溶け候補
+            if prev["edge"] > 4.5 and cur["edge"] < prev["edge"] * 0.55:
+                issues.append({"t": t, "kind": "blur_drop",
+                               "label": "ぼけ・輪郭溶け候補",
+                               "severity": 2,
+                               "detail": f"エッジ {prev['edge']:.1f}→{cur['edge']:.1f}"})
+        hist.append(cur)
+        prev = {**cur, "lum": lum}
+    # v55: 単発サンプルだけの静止/ぼけ/高周波はノイズとして落とす
+    # (次サンプルでも続く、または極端な場合だけ残す)
+    def _sustained(it):
+        i = int(round(it["t"] * 2))
+        nxt = series[i + 1] if i + 1 < len(series) else None
+        if it["kind"] == "freeze":
+            return (nxt is not None and nxt.get("diff") is not None
+                    and nxt["diff"] < 0.6)
+        if it["kind"] == "blur_drop" and nxt is not None and i >= 1:
+            return nxt["edge"] < series[i - 1]["edge"] * 0.75
+        if it["kind"] == "hf_spike" and nxt is not None and i >= 1:
+            return nxt["hf"] > series[i - 1]["hf"] * 1.5 + 0.004
+        if it["kind"] == "skin_jump" and nxt is not None and i >= 1:
+            cur_sd = series[i]["skin"] - series[i - 1]["skin"]
+            nxt_sd = nxt["skin"] - series[i]["skin"]
+            # 次も同方向へ小さく続く = ズーム遷移の途中。落とす
+            if cur_sd * nxt_sd > 0 and abs(nxt_sd) < abs(cur_sd) * 0.6 \
+                    and abs(cur_sd) <= 0.16:
+                return False
+        return True
+    issues = [it for it in issues if _sustained(it)]
+    # 連続する同種issueは代表1件へ圧縮 (区間表示)
+    merged = []
+    for it in sorted(issues, key=lambda x: (x["kind"], x["t"])):
+        if merged and merged[-1]["kind"] == it["kind"] and it["t"] - merged[-1]["t_end"] <= 1.0:
+            merged[-1]["t_end"] = it["t"]; merged[-1]["count"] += 1
+            merged[-1]["severity"] = max(merged[-1]["severity"], it["severity"])
+        else:
+            merged.append({**it, "t_end": it["t"], "count": 1})
+    merged.sort(key=lambda x: x["t"])
+    # スコア: 重大度と区間数で減点
+    score = 100
+    per_kind = {}
+    for it in merged:
+        d = {1: 2, 2: 7, 3: 16}[it["severity"]] + min(4, it["count"] - 1)
+        cap = 4 if it["kind"] == "skin_jump" else 16
+        per_kind[it["kind"]] = min(cap, per_kind.get(it["kind"], 0) + d)
+    # v55: 同時刻の急変+顔手急変は同一事象の二重減点を避ける
+    jump_ts = [it["t"] for it in merged if it["kind"] == "jump"]
+    if jump_ts and "skin_jump" in per_kind:
+        overlap = any(abs(it["t"] - jt) <= 0.5 for it in merged
+                      if it["kind"] == "skin_jump" for jt in jump_ts)
+        if overlap:
+            per_kind["skin_jump"] = min(per_kind["skin_jump"], 2)
+    score -= sum(per_kind.values())
+    if not meta["has_audio"]:
+        score -= 4
+    if meta["duration"] and meta["duration"] < 1:
+        score -= 20
+    score = max(0, min(100, score))
+    # 怪しいフレーム代表時刻 (重大度順に最大6)
+    picks = []
+    for it in sorted(merged, key=lambda x: (-x["severity"], x["t"])):
+        if all(abs(it["t"] - p["t"]) > 1.0 for p in picks):
+            picks.append({"t": it["t"], "label": it["label"], "kind": it["kind"]})
+        if len(picks) >= 6:
+            break
+    picks.sort(key=lambda x: x["t"])
+    return {"meta": meta, "score": score,
+            "grade": "◎" if score >= 90 else "○" if score >= 75 else "△" if score >= 55 else "×",
+            "issues": merged, "picks": picks, "series": series,
+            "sampled_frames": len(frames), "sample_fps": 2,
+            "note": "候補検出です。顔・手・瓶・文字の崩れ断定ではなく目視確認の入口です"}
+
+def run_qc(job_id):
+    """ジョブ出力へQC実行し qc.json へキャッシュ。"""
+    with _qc_lock:
+        if job_id in _qc_cache:
+            return _qc_cache[job_id]
+    d = JOBS_DIR / job_id
+    f = d / "output.mp4"
+    if not f.exists():
+        return None
+    cache_f = d / "qc.json"
+    if cache_f.exists():
+        try:
+            data = json.loads(cache_f.read_text(encoding="utf-8"))
+            with _qc_lock:
+                _qc_cache[job_id] = data
+            return data
+        except Exception:
+            pass
+    data = _qc_analyze(f)
+    data["job_id"] = job_id
+    try:
+        cache_f.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+    with _qc_lock:
+        _qc_cache[job_id] = data
+    return data
+
+def qc_frame_jpeg(path, t, width=480):
+    exe = FFMPEG if Path(FFMPEG).exists() else (shutil.which("ffmpeg") or FFMPEG)
+    try:
+        r = subprocess.run([exe, "-v", "quiet", "-ss", str(max(0.0, t)),
+                            "-i", str(path), "-frames:v", "1",
+                            "-vf", f"scale={width}:-2", "-f", "image2pipe",
+                            "-vcodec", "mjpeg", "-q:v", "4", "-"],
+                           capture_output=True, timeout=30)
+        return r.stdout if r.stdout[:2] == b"\xff\xd8" else None
+    except Exception:
+        return None
+
+
+# ===== v46: QCフィードバック再生成 =====
+# QC指摘(kind)ごとに、再生成プロンプトへ足す修正指示と日本語ラベル。
+# 元ジョブ設定は引き継ぎ、プロンプト末尾へ確定ブロックを付けるだけ。
+QC_FIXES = {
+    "skin_jump": ("顔・手の動きを小さくゆっくりに",
+        "Keep the exact same gesture, pose sequence and camera movement as "
+        "described above, but perform the face and hand movement slightly "
+        "smaller and slower so it stays clean. Fingers stay natural and "
+        "clearly separated and never merge into the face or body. The same "
+        "face, hairstyle and hands keep exactly the same shape in every "
+        "frame."),
+    "blur_drop": ("シャープで輪郭くっきり",
+        "Sharp focus throughout with crisp, clean edges and fine detail. "
+        "No blur, no soft melting outlines, no smearing during motion."),
+    "hf_spike": ("文字・ロゴなしを強化",
+        "Absolutely no text, letters, numbers, logos, labels, watermarks or "
+        "signage anywhere in the frame. Product surfaces and backgrounds "
+        "stay clean, plain and unmarked."),
+    "black": ("黒フレームなし・明るく",
+        "Bright, well-lit exposure in every frame. No black frames, no "
+        "fade to black, no sudden darkness."),
+    "dark": ("明るさを上げる",
+        "Raise the overall brightness with clear, even lighting so the "
+        "subject is always fully visible. No murky or underexposed frames."),
+    "freeze": ("止まらず動き続ける",
+        "Continuous gentle motion through the whole clip: the subject and "
+        "background keep moving subtly and never freeze or hold a still "
+        "frame."),
+    "jump": ("急変・カットなしで滑らかに",
+        "Keep the exact same camera movement, framing changes and timing "
+        "as described above, but make every transition continuous and "
+        "gradual: no sudden cuts, jumps, teleporting, morphing or abrupt "
+        "changes of pose, costume or scenery within the shot."),
+    "no_audio": ("音声をしっかり入れる",
+        "Include clear, natural audio for the whole clip as specified "
+        "(voice and/or sound effects); do not output a silent video."),
+}
+
+def qc_anchor_frames(src_dir, qc):
+    """v55: 元動画からアンカー画像 (先頭/中盤) を切り出す。
+    再生成で人物・構図・カメラ開始位置を元動画へ寄せるため。"""
+    src = src_dir / "output.mp4"
+    if not src.exists():
+        return []
+    meta = (qc or {}).get("meta") or {}
+    dur = float(meta.get("duration") or 0)
+    first_issue = min([it["t"] for it in (qc or {}).get("issues") or []],
+                      default=dur or 5)
+    mid_t = max(0.3, min(dur * 0.3 if dur else 1.0, first_issue - 0.6))
+    out = []
+    for name, t in (("qc_anchor_first.jpg", 0.1), ("qc_anchor_mid.jpg", mid_t)):
+        data = qc_frame_jpeg(src, t, width=1024)
+        if data:
+            (src_dir / name).write_bytes(data)
+            out.append(name)
+    return out
+
+def qc_feedback_block(qc, job):
+    """QC結果から (確定ブロック文字列, 修正ラベル一覧, kind一覧) を作る。"""
+    kinds = []
+    for it in (qc or {}).get("issues") or []:
+        k = it.get("kind")
+        if k in QC_FIXES and k not in kinds:
+            kinds.append(k)
+    meta = (qc or {}).get("meta") or {}
+    if not meta.get("has_audio") and (job.get("voice_audio") or job.get("sfx_audio")):
+        if "no_audio" not in kinds:
+            kinds.append("no_audio")
+    if not kinds:
+        return "", [], []
+    fixes = [QC_FIXES[k][0] for k in kinds]
+    lines = ["QC FEEDBACK FIXES (minimal corrections only. Keep the SAME "
+             "person: identical face, hairstyle, outfit and body. Keep the "
+             "SAME scene, composition, camera movement, framing and timing "
+             "as described above. Do not redesign the subject or the shot; "
+             "only fix the defects below, with strong temporal "
+             "consistency):"]
+    lines += [f"- {QC_FIXES[k][1]}" for k in kinds]
+    return "\n".join(lines), fixes, kinds
+
+def qc_soften_prompt(prompt, kinds):
+    """v58: QC再生成時、元プロンプトの「突然/高速」表現が修正指示と
+    衝突して崩れが再発するため、キャラ・カメラ指定は残したまま
+    速度表現だけ穏やかに置き換える。"""
+    if not ({"jump", "skin_jump"} & set(kinds or [])):
+        return prompt
+    subs = [
+        (r"\bsuddenly\b", "smoothly"), (r"\bsudden\b", "gradual"),
+        (r"\bvery fast\b", "at a moderate pace"),
+        (r"\brapidly\b", "smoothly"), (r"\brapid\b", "smooth"),
+        (r"\bquickly\b", "smoothly"), (r"\bfast\b", "moderate"),
+        (r"\bwhipping\b", "flowing"), (r"\bwhips\b", "flows"),
+    ]
+    out = prompt or ""
+    for pat, rep in subs:
+        out = re.sub(pat, rep, out, flags=re.I)
+    return out
+
+def strip_qc_feedback(prompt):
+    """前回のQCフィードバック確定ブロックを剥がす（重ね掛け防止）。"""
+    return re.split(r"\n\s*QC FEEDBACK FIXES\b", prompt or "")[0].rstrip()
+
 
 HTML = r"""<!doctype html><html lang="ja"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -1521,7 +2619,7 @@ h1 .thin{font-weight:300;color:#cfe9ff}
  border:1px solid rgba(0,229,255,.4);padding:5px 8px;background:rgba(0,229,255,.06)}
 .chip.pink{color:#ff8ac8;border-color:rgba(255,46,166,.45);background:rgba(255,46,166,.07)}
 /* status banner */
-#busyBanner{flex:0 0 430px;display:flex;align-items:center;gap:12px;padding:14px 18px;
+#busyBanner{flex:0 0 560px;min-height:120px;display:flex;align-items:center;gap:12px;padding:8px 18px;
  border:1px solid rgba(0,255,163,.5);background:linear-gradient(100deg,rgba(0,255,163,.12),rgba(5,18,20,.92));
  clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,18px 100%,0 calc(100% - 18px));
  box-shadow:0 0 26px rgba(0,255,163,.12)}
@@ -1532,7 +2630,9 @@ h1 .thin{font-weight:300;color:#cfe9ff}
 #busyBanner.converting #busyDot{background:var(--amber);box-shadow:0 0 16px var(--amber);animation:pulse 1s infinite}
 @keyframes pulse{0%,100%{opacity:1;transform:scale(1)}50%{opacity:.35;transform:scale(.72)}}
 #busyText{font-size:16px;font-weight:800;letter-spacing:.03em}
-#busySub{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:3px}
+@font-face{font-family:'OrbitronPct';src:url(data:font/woff2;base64,d09GMgABAAAAAASIAA8AAAAACSwAAAQuAAIAQgAAAAAAAAAAAAAAAAAAAAAAAAAAGyAcKgZgP1NUQVQqADwRCAqKWIg2ATYCJAMwCxoABCAFgUoHIAwHG+gGIK4HeENM9TuoqGIIVVUHYaQl1G7mrffjywVPZMf7ZubuPnY/Q99GUgexpFQBKpNOfTodjMu7BzSASITbHCLT4iL7MoBi3v//bX5J2JbNLxn6zgt92ogJ4qSKl/SXzUJbaCZp2xudAOb/jWDy9SY54f9/fm1WHh4hQvKooZKI8e7j/u8QkaWlVfG2Eq2LS7SUPOSZrmEoUUnUwKBwvZY99t69ESCbspRHOnftPRgaEcD/AQCRp1RH58aZOmrudGRAYO9IVy1NDLpGGwC9hnOR4VhKMs1QQH/neEluqEYL+/2fA0+EYafUzvoWqIgiCJkIUDT1l0UXTJg4t5oMRBIT1QEKrLrNKB5RfQgJFtQdCp8URv3+e0KLCTKH5aH0ewBKdnz5EtF4u2ZHDjMpIGguG0pcjiTOoNJMW7JIhhXYHI0CviaHKi44XpGNmXFOssQsErPn9Ylb85e1kdP76sh00ceF7uMkp3enyHSZ4NdswwnRPXuIi5hIbH4AJVbFvHlHNk22zPZ/UoxFdw/Xiou2uzC4Na/nXJi61WhkNGe+KuwqOrnM8mlsRBbmOWVCNuPFIVk9RORCrjfkn3NEYHOck8AjOMobFwG5RudwclQoBFfkZkDzwTLNAxKZ4JmKRGpPzD1ymLmHHTKHWCLJcDVRhh6cQ2ApaTWkDORY1wzmDgHTa8N9Gb13F3p2nDgu2x5tsXpOwaLjs4Cw62rbv7EXvHmZn7JiyQqehJedi9uh6HHHmXAfxbCdztle6srddjBUG5rm6VOMCudx4Rd/9FXf9Za1oHgou+KYujrawQK23dBmtv1MSoUyLGuYUl0ENK5uuYEH4XbRcrCW0MJv12OOXm/cb1lt05y1LGDrja0YXmxjuIZhb7cg8EpPpR6lurvc5dqdJY86S9aP3jj62piOPF/mCaPceqCOsIK+iuWZx0FDld+s6bWUCp8Ys2kgrh0Dx4WH+NMN9297U4dQdBnmQIHYJ3L0r5xhq7q8oI1q2t3GZ7hmezEMmi3szlx4tEiwzQ0qr5aNOFk1a6o3e3uIRLKgjvVRosxWyc48vAoPqwwuTmhE1NJWzdlq9csMTAWPqunthILTcLFfQq0kM45sgtjnoH/XY1lWsGNXs822Xc15ZTiuhUAYHYeyspQ2B1f/7xv7Lz8EiHGJHwJlQMksKAln48Zv6ogc+3JN1Y8H4H8AlI5HBrfeHpHX+jdG/AR4bjkWAN/7lI4QsE26BRIUAIEfv/JjhFzALAjt9F7+yDxxkE7EXGlhjjTRdxJV15oWOoaZZ68zje2J+iRyzyDIMwiyX0JfiEhEByEfRKnkkq+MqEh5SNhtVRDwDP+PyVDIZMKoJJMCqqmkjFIiySGPGorJoBIwFvVLn0k8jpwUzyP/pXyod1TJwJOy/EnZEAHgPxrSum/Jf/mlyAcAAAA=) format('woff2');font-weight:800;font-display:swap}
+#busyPct{margin-left:auto;font:800 95px/.9 'OrbitronPct','Bahnschrift',Consolas,monospace;color:var(--cyan);min-width:295px;text-align:right;letter-spacing:-.02em;text-shadow:0 0 18px rgba(0,229,255,.55),0 0 42px rgba(255,46,166,.35);transform:skewX(-4deg)} #busyBanner.busy #busyPct{text-shadow:0 0 18px rgba(255,56,96,.75),0 0 46px rgba(255,46,166,.5)}
+@media(max-width:1100px){#busyBanner{flex-basis:470px;min-height:100px}#busyPct{font-size:70px;min-width:217px}}@media(max-width:640px){#busyBanner{min-height:72px}#busyPct{font-size:43px;min-width:136px}} #busyBanner.busy #busyPct{color:#ff8fa8} #busySub{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:3px}
 /* ===== layout ===== */
 .grid{display:grid;grid-template-columns:430px minmax(640px,1fr) 450px;gap:18px;align-items:start}
 .panel{position:relative;background:var(--panel);border:1px solid var(--line2);
@@ -1592,6 +2692,10 @@ button{width:100%;border:0;cursor:pointer;color:#fff;font-weight:800;letter-spac
 button:hover:not(:disabled){filter:brightness(1.18)}
 button:active:not(:disabled){transform:translateY(1px)}
 button:disabled{opacity:.42;cursor:wait}
+#modelDl{padding:12px 10px;font-size:13px;color:#02131a;
+ background:linear-gradient(95deg,var(--cyan),#35b6ff 45%,var(--violet))}
+#modelDlCancel{padding:10px;font-size:13px;background:rgba(255,46,166,.18);
+ border:1px solid rgba(255,46,166,.55)}
 #expand{padding:13px 10px;font-size:14px;background:linear-gradient(95deg,var(--violet),var(--magenta));
  box-shadow:0 0 22px rgba(138,92,255,.35)}
 #go{margin-top:20px;padding:19px 12px;font-size:19px;color:#02131a;
@@ -1643,7 +2747,39 @@ button:disabled{opacity:.42;cursor:wait}
 .monitor-cap{display:none;margin-top:8px;font-size:12px;color:var(--muted);line-height:1.6;word-break:break-all}
 .monitor-cap.show{display:block}
 .monitor-cap a{color:var(--cyan);font-weight:800;text-decoration:none}
+/* v49: prev/next preview navigation under the finished video */
+.monitor-nav{display:none;align-items:center;gap:8px;margin-top:9px}
+.monitor-nav.show{display:flex}
+.monitor-nav button{flex:1;width:auto;padding:11px 8px;font-weight:900;cursor:pointer;color:#eaf7ff;
+ background:rgba(0,229,255,.10);border:1px solid rgba(0,229,255,.45)}
+.monitor-nav button:hover:not(:disabled){background:rgba(0,229,255,.22)}
+.monitor-nav button:disabled{opacity:.32;cursor:default}
+.monitor-nav .mnav-count{flex:0 0 auto;min-width:64px;text-align:center;font:800 13px ui-monospace,Consolas,monospace;color:var(--cyan)}
+.monitor-nav .mnav-new{flex:1.2;color:#021a10;background:linear-gradient(95deg,var(--green),var(--cyan));border:0}
+body[data-theme="light"] .monitor-nav button,body[data-theme="pastel"] .monitor-nav button{color:#243447}
 .jobcard.done{cursor:pointer}
+/* v39: auto QC panel under OUTPUT MONITOR */
+.qcpanel{display:none;margin-top:10px;border:1px solid var(--line2);background:rgba(2,7,18,.72);padding:11px 12px}
+.qcpanel.show{display:block}
+.qchead{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.qcscore{font:900 30px ui-monospace,Consolas,monospace;color:var(--cyan)}
+.qcscore small{font-size:12px;color:var(--muted)}
+.qcmeta{font-size:12px;color:var(--muted);line-height:1.7}
+.qcbtn{margin-left:auto;width:auto;flex:0 0 auto;padding:9px 14px;font-weight:800;cursor:pointer;color:#021a10;
+ background:linear-gradient(95deg,var(--green),var(--cyan));border:0}
+.qcfix{display:flex;gap:8px;align-items:center;flex-wrap:wrap;margin-top:10px;font-size:12px;color:#d7ecff}
+.qcfix select{width:auto;padding:7px 9px}
+.qcfix .qcbtn{margin-left:0}
+.qcfix .qcbtn:disabled{opacity:.45;cursor:wait}
+body[data-theme="light"] .qcfix,body[data-theme="pastel"] .qcfix{color:#243447}
+.qcissues{margin-top:9px;font-size:12px;line-height:1.9;color:#d7ecff}
+.qcissues .sev3{color:#ff9d94}.qcissues .sev2{color:#ffd28a}.qcissues .sev1{color:#bfe3ff}
+.qcpicks{display:flex;gap:8px;flex-wrap:wrap;margin-top:9px}
+.qcpick{width:31%;min-width:120px;cursor:pointer;border:1px solid var(--line2);background:#000;padding:0;text-align:left}
+.qcpick img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}
+.qcpick span{display:block;padding:5px 7px;font-size:11px;color:#d7ecff;line-height:1.5}
+body[data-theme="light"] .qcpanel,body[data-theme="pastel"] .qcpanel{background:rgba(255,255,255,.82)}
+body[data-theme="light"] .qcissues,body[data-theme="pastel"] .qcissues{color:#243447}
 .jobcard.selected{outline:2px solid var(--magenta);outline-offset:1px}
 .flow{display:grid;grid-template-columns:repeat(4,1fr);gap:7px;margin-top:14px}
 .flow div{border:1px solid var(--line2);background:rgba(0,229,255,.04);padding:9px 6px;text-align:center;
@@ -1897,6 +3033,10 @@ body[data-theme="light"] #settingsBtn,body[data-theme="pastel"] #settingsBtn{col
 #genState.converting #genDot{background:var(--amber);box-shadow:0 0 14px var(--amber);animation:pulse 1s infinite}
 #genPct{margin-left:auto;font:800 22px ui-monospace,Consolas,monospace;color:var(--cyan)}
 #genState.busy #genPct{color:#ff8fa8}
+/* v56: keep generation percent readable on bright themes, including while busy */
+body[data-theme="light"] #busyBanner #busyPct,body[data-theme="light"] #busyBanner.busy #busyPct,body[data-theme="light"] #busyBanner.converting #busyPct,body[data-theme="light"] #genState #genPct,body[data-theme="light"] #genState.busy #genPct,body[data-theme="light"] #genState.converting #genPct{color:#111827;text-shadow:0 1px 0 rgba(255,255,255,.75),0 0 14px rgba(17,24,39,.18)}
+body[data-theme="pastel"] #busyBanner #busyPct,body[data-theme="pastel"] #busyBanner.busy #busyPct,body[data-theme="pastel"] #busyBanner.converting #busyPct,body[data-theme="pastel"] #genState #genPct,body[data-theme="pastel"] #genState.busy #genPct,body[data-theme="pastel"] #genState.converting #genPct{color:#24131d;text-shadow:0 1px 0 rgba(255,255,255,.8),0 0 14px rgba(36,19,29,.18)}
+body[data-theme="light"] #busySub{color:#475569}body[data-theme="pastel"] #busySub{color:#6a4359}
 #genSub{display:block;font-size:11.5px;font-weight:400;color:var(--muted);margin-top:2px}
 /* v32: generating glow — soft breathing aura around the status zones, all themes */
 #busyBanner,#genState{position:relative;--glow-rgb:255,56,96;--glow-rgb2:255,46,166}
@@ -1929,6 +3069,7 @@ body[data-theme="pastel"] #busyBanner.busy::after,body[data-theme="pastel"] #gen
   filter:drop-shadow(0 0 10px rgba(var(--glow-rgb),.65));
   box-shadow:0 0 24px rgba(var(--glow-rgb),.42),inset 0 0 18px rgba(var(--glow-rgb),.16)}
  #busyBanner.busy::after,#busyBanner.converting::after,#genState.busy::after,#genState.converting::after{animation:none!important;opacity:.8}}
+
 .sysrow{margin-top:14px}
 .syshead{display:flex;justify-content:space-between;align-items:baseline;gap:8px}
 .sysname{font:800 11px ui-monospace,Consolas,monospace;letter-spacing:.18em;color:#cfe6ff}
@@ -2003,7 +3144,7 @@ label{color:#f0f7ff}
 input,textarea,select{background:rgba(2,7,18,.97);border-color:rgba(0,229,255,.42)}
 input::placeholder,textarea::placeholder{color:#a8c2e0;opacity:1}
 input[type=file]{color:#d2e5fa}
-#busySub,#genSub,.monitor-body span,.sysval{color:#c9ddf4}
+#busySub,.monitor-body span,.sysval{color:#c9ddf4}
 .qprompt{color:#e2efff}
 .jobcard details{color:#b9d0ec}
 body[data-theme="light"]{--muted:#3d5170;--dim:#5a6f8c}
@@ -2329,15 +3470,57 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
 @media (prefers-reduced-motion:reduce){
  .camicon .mv{animation:none!important}
 }
+
+/* v38 storyboard + project */
+#storyboardBox,#projectBox{margin-top:14px;border:1px solid rgba(0,229,255,.35);background:rgba(4,14,28,.55);padding:12px}
+#projectBox{border-color:rgba(0,255,163,.35)}
+.sbhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.sbtitle{font-size:13px;font-weight:800;letter-spacing:.08em}
+.sbcut{display:grid;grid-template-columns:190px 1fr;gap:12px;margin-top:12px;padding:10px;border:1px solid var(--line2);background:rgba(2,7,18,.65)}
+.sbdrop{position:relative;min-height:118px;border:2px dashed rgba(0,229,255,.45);display:flex;align-items:center;justify-content:center;text-align:center;color:var(--muted);font-size:12px;cursor:pointer;overflow:hidden;background:rgba(0,229,255,.04)}
+.sbdrop.over{border-color:var(--magenta);background:rgba(255,46,166,.12);color:var(--text)}
+.sbdrop img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
+.sbdrop .sbno{position:absolute;top:6px;left:6px;z-index:2;background:var(--cyan);color:#02131a;font:800 11px ui-monospace,monospace;padding:2px 7px}
+.sbdrop .sbhint{padding:10px;pointer-events:none}
+.sbdesc{min-height:64px}
+.sbline{margin-top:8px}
+#dialogueBox{margin-top:12px;border:1px solid rgba(255,46,166,.35);background:rgba(20,4,18,.45);padding:12px}
+.dlgtitle{font-size:13px;font-weight:800;letter-spacing:.08em}
+.dlgrow{display:grid;grid-template-columns:1fr 1fr 110px;gap:8px;margin-top:10px}
+.dlgrow label,.dlgtext-wrap label{font-size:12px}
+/* v51: dialogue field labels above inputs (like the line label) */
+.dlgrow label,.sbdlg label{display:flex;flex-direction:column;align-items:stretch;gap:6px;margin:0;white-space:normal;overflow:visible}
+.dlgrow label input,.sbdlg label input{width:100%;min-width:0}
+.dlgtext{min-height:52px}
+.dlgdel{width:auto;padding:8px 12px;font-size:12px;background:linear-gradient(95deg,rgba(255,46,166,.22),rgba(138,92,255,.30));border:1px solid rgba(255,46,166,.5);color:var(--text)}
+.sbdlg{display:grid;grid-template-columns:1fr 1fr 130px;gap:8px;margin-top:8px}
+.sbdlg label{font-size:12px;margin:0;font-weight:400}
+@media(max-width:760px){.dlgrow,.sbdlg{grid-template-columns:1fr}}
+.sbrow{display:flex;gap:8px;align-items:center;margin-top:8px;flex-wrap:wrap}
+.sbrow input[type=number]{width:96px}
+.sbrow button,.sbtools button{width:auto;padding:8px 12px;font-size:12px;background:linear-gradient(95deg,rgba(0,229,255,.22),rgba(138,92,255,.30));border:1px solid rgba(0,229,255,.5);color:var(--text)}
+#sbPromptize{background:linear-gradient(95deg,var(--cyan),var(--violet));color:#02131a;font-weight:700}
+.projrow button{background:linear-gradient(95deg,rgba(0,255,163,.25),rgba(0,229,255,.25));border:1px solid rgba(0,255,163,.5);color:var(--text)}
+.sbtools{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+#sbStatus,#projStatus{margin-top:8px}
+.projrow{display:grid;grid-template-columns:1fr auto;gap:8px;margin-top:10px}
+.projrow button{width:auto;padding:10px 14px}
+@media(max-width:760px){.sbcut{grid-template-columns:1fr}.sbdrop{min-height:150px}}
+button,label,.chk,h2,h3,.sbtitle,.dlgtitle,.camtitle,.ptitle{white-space:nowrap}
+button{overflow:hidden;text-overflow:ellipsis}
+label{overflow:hidden;text-overflow:ellipsis}
+label:has(input),label:has(select){overflow:visible}
+.note{line-height:1.45}
+select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 </style></head><body data-state="idle" data-theme="mio"><div class="mio-sparks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="shell">
 
 <header class="topbar">
  <div class="brand"><div class="mio-face" aria-hidden="true"><i class="f-blink"></i><i class="f-smile"></i><i class="f-talk"></i></div><div class="logo" role="img" aria-label="みお"></div><div>
   <h1>Tela <span class="slash">//</span> <span class="thin">GENERATION CONSOLE</span></h1>
-  <div class="sub">IN／OUTフレーム＋参照画像＋プロンプトで、Windows PCのtela（MiniMax H3）が動画を作るにゃん</div>
+  <div class="sub">IN／OUT＋参照＋プロンプトで動画生成にゃん</div>
   <div class="chips"><span class="chip">MINIMAX H3</span><span class="chip">LOCAL RENDER</span><span class="chip">24 FPS</span><span class="chip pink">QUEUE ×20</span></div>
  </div></div>
- <div id="busyBanner"><span id="busyDot"></span><span><span id="busyText">状態を確認中…</span><span id="busySub"></span></span></div>
+ <div id="busyBanner"><span id="busyDot"></span><span><span id="busyText">状態を確認中…</span><span id="busySub"></span></span><span id="busyPct"></span></div>
 </header>
 <button id="settingsBtn" type="button" aria-label="設定" aria-expanded="false" title="設定 / Settings">⚙</button>
 <div class="themebar" id="settingsPanel" aria-label="設定">
@@ -2349,7 +3532,7 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
   <button type="button" data-theme-value="pastel" aria-pressed="false">パステル</button>
   <button type="button" data-theme-value="noir" aria-pressed="false">黒系</button>
  </div>
- <span id="themeNote">選んだテーマはこのブラウザに保存されるにゃん</span></div>
+ <span id="themeNote">保存されるにゃん</span></div>
  <div class="setgroup"><span class="tlabel">🌐 LANGUAGE / 言語</span>
   <div class="lang-btns" id="langBtns">
    <button type="button" data-lang-value="ja" aria-pressed="true">日本語</button>
@@ -2364,25 +3547,25 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
    <button type="button" data-lang-value="ru" aria-pressed="false">Русский</button>
    <button type="button" data-lang-value="ar" aria-pressed="false">العربية</button>
    <button type="button" data-lang-value="hi" aria-pressed="false">हिन्दी</button>
-  </div><span id="langNote">言語もこのブラウザに保存されるにゃん</span></div>
+  </div><span id="langNote">保存されるにゃん</span></div>
  <div class="setgroup"><span class="tlabel">💾 SAVE FOLDER / 保存先</span>
   <div class="savewrap"><input id="saveDir" type="text" spellcheck="false"
-   placeholder="例：D:\tela\outputs（空欄ならジョブフォルダのみ）">
+   placeholder="空欄＝ジョブ内のみ">
   <button type="button" id="saveDirBrowse">📁 選択</button>
   <button type="button" id="saveDirClear">クリア</button></div>
-  <span id="saveNote">完了した動画／画像をここへもコピーするにゃん（このブラウザに保存）</span></div>
+  <span id="saveNote">完成品もここへ保存にゃん</span></div>
 </div>
 
 
 <div id="dirPicker" role="dialog" aria-modal="true">
  <div class="dirbox">
-  <h2 id="dirTitle">保存先フォルダを選択</h2>
+  <h2 id="dirTitle">保存先を選択</h2>
   <div class="dirpathrow"><input id="dirPath" type="text" spellcheck="false">
    <button type="button" id="dirUp">⬆ 上へ</button>
    <button type="button" id="dirDrives">💽 ドライブ</button></div>
   <div id="dirList"></div>
   <div class="dirfoot"><button type="button" id="dirCancel">キャンセル</button>
-   <button type="button" id="dirSelect">このフォルダを選択</button></div>
+   <button type="button" id="dirSelect">選択</button></div>
  </div>
 </div>
 
@@ -2393,18 +3576,18 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
   <div class="phead"><span class="pnum">01</span><span class="ptitle">入力素材</span><span class="pen">INPUT SOURCE</span></div>
   <label>モード<span class="en">MODE</span></label>
   <select id="mode">
-   <option value="normal">通常（IN／OUTフレーム＋参照画像）</option>
-   <option value="identity">🧑 人物強化（参照画像の顔・髪・体型を強く固定）</option>
-   <option value="v2v">🎬 V2V動きトレース（1番目=動き元動画、2番目以降=キャラ画像で置換）</option>
+   <option value="normal">通常</option>
+   <option value="identity">🧑 人物強化</option>
+   <option value="v2v">🎬 V2V動きトレース</option>
   </select>
   <div id="v2vBox" style="display:none">
-   <label>1番目：動き元の動画<span class="en">GUIDE VIDEO</span></label>
+   <label>動き元動画<span class="en">GUIDE VIDEO</span></label>
    <input id="guide" type="file" accept="video/*">
-   <label>2番目以降：キャラ画像（最大8枚）<span class="en">CHARACTER REF</span></label>
+   <label>キャラ画像（最大8）<span class="en">CHARACTER REF</span></label>
    <input id="v2vRefs" type="file" accept="image/*" multiple><div id="v2vThumbs" class="thumbs"></div>
    <div id="charDescs"></div>
-   <label style="font-weight:400"><input id="keepAudio" type="checkbox" checked> 元動画の音声をそのまま使う</label>
-   <div class="note">キャラ説明欄に「元動画の誰と置き換えるか」を書くにゃん（例：the man on the left in the black jacket ／ the woman on the right with long hair）。左右だけより服・髪の説明を足すと取り違えが減るにゃん。プロンプト欄は空でもOK。秒数は元動画に合わせるにゃん。</div>
+   <label style="font-weight:400"><input id="keepAudio" type="checkbox" checked> 元の音声を使う</label>
+   <div class="note">置換相手を服・髪で指定にゃん。プロンプト空欄OK。</div>
   </div>
   <div class="frames">
    <div><label>INフレーム<span class="en">INPUT</span></label>
@@ -2412,53 +3595,66 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
    <div><label>OUTフレーム<span class="en">OUTPUT</span></label>
     <input id="last" type="file" accept="image/*"><img id="previewLast" class="preview"></div>
   </div>
-  <label>参照画像（最大8枚）<span class="en">REFERENCE ×8</span></label>
+  <label>参照画像（最大8）<span class="en">REFERENCE ×8</span></label>
   <input id="refs" type="file" accept="image/*" multiple><div id="refThumbs" class="thumbs"></div>
   <div class="note" style="border:1px solid var(--line2);padding:11px 12px;background:rgba(0,229,255,.04)">
-   <b>MODE GUIDE</b><br>通常＝IN→OUTの変化／参照で見た目を補助<br>
-   人物強化＝参照1枚目の顔・髪・体型を強く固定<br>
-   V2V＝元動画の動き・カメラを別キャラへトレース</div>
-  <div class="note"><b>1枚目＝人物固定</b>（顔・髪の長さ・体型を維持）、2枚目以降＝衣装／小物／背景だにゃん。IN→OUTフレームを入れると、その変化へ向かう動きになるにゃん。</div>
+   通常＝IN→OUT／人物強化＝顔固定／V2V＝動き複製</div>
+  <div class="note">参照1枚目＝人物、以降＝衣装・背景にゃん。</div>
  </section>
 
  <!-- 04 SYSTEM MONITOR (left-bottom) -->
  <section class="panel sysmon" id="sysmon">
   <div class="phead"><span class="pnum">04</span><span class="ptitle">システム</span><span class="pen">SYSTEM MONITOR</span></div>
-  <div id="genState"><span id="genDot"></span><span><span id="genText">状態を確認中…</span><span id="genSub"></span></span><span id="genPct"></span></div>
   <div class="sysrow"><div class="syshead"><span class="sysname">GPU</span><span class="sysval sysdyn" id="gpuVal">—</span></div>
    <canvas class="sysgraph" id="gpuGraph" width="760" height="104"></canvas></div>
-  <div class="sysrow"><div class="syshead"><span class="sysname">VRAM</span><span class="sysval sysdyn" id="vramVal">—</span></div>
+  <div class="sysrow"><div class="syshead"><span class="sysname">VRAM（GPU全体）</span><span class="sysval sysdyn" id="vramVal">—</span></div>
    <canvas class="sysgraph" id="vramGraph" width="760" height="104"></canvas></div>
   <div class="sysrow"><div class="syshead"><span class="sysname">CPU</span><span class="sysval sysdyn" id="cpuVal">—</span></div>
    <canvas class="sysgraph" id="cpuGraph" width="760" height="104"></canvas></div>
   <div class="sysrow"><div class="syshead"><span class="sysname">RAM</span><span class="sysval sysdyn" id="ramVal">—</span></div>
    <canvas class="sysgraph" id="ramGraph" width="760" height="104"></canvas></div>
-  <div class="note">直近約2分の推移だにゃん（2秒ごと更新）。生成中はGPU／VRAMが跳ね上がるにゃん。</div>
+  <div class="note">直近2分・2秒更新にゃん。</div>
+  <label>使用GPU<span class="en">GPU DEVICE</span></label>
+  <select id="gpuDevice"><option value="">自動（0番）</option></select>
+  <div class="note" id="gpuNote">複数GPUでは生成に使う1枚を選べるにゃん。</div>
+  <label>モデル<span class="en">MODELS</span></label>
+  <div id="modelFiles" class="note">確認中…</div>
+  <div style="margin-top:8px">
+   <button id="modelDl" type="button" style="display:none">⬇ 不足モデルをダウンロード</button>
+   <button id="modelDlCancel" type="button" style="display:none;margin-top:8px">キャンセル</button>
+  </div>
+  <div id="modelDlStatus" class="note"></div>
  </section>
  </div>
 
  <!-- 02 PROMPT -->
  <section class="panel violet">
   <div class="phead"><span class="pnum">02</span><span class="ptitle">プロンプト</span><span class="pen">PROMPT ENGINE</span></div>
-  <label>日本語で簡単な指示（任意）<span class="en">IDEA → PROMPT</span></label>
-  <textarea id="idea" placeholder="例：メイド喫茶で笑顔で手を振って、最後にウインク。カメラはゆっくり寄る"></textarea>
+  <label>簡単な指示（任意）<span class="en">IDEA → PROMPT</span></label>
+  <textarea id="idea" placeholder="例：笑顔で手を振る。ゆっくり寄る"></textarea>
+  <div id="dialogueBox">
+   <div class="sbhead"><span class="dlgtitle">🎙 セリフ（任意）</span><span class="en">DIALOGUE</span></div>
+   <div class="note" style="margin-top:6px">短いセリフが安定にゃん（3秒に1文）。音声は自動ON。</div>
+   <div id="dlgLines"></div>
+   <div class="sbtools"><button id="dlgAdd" type="button">＋ セリフ追加</button></div>
+  </div>
   <div class="row convert">
-   <div><label>変換モデル（PCのOllama）<span class="en">LOCAL LLM</span></label>
+   <div><label>変換モデル<span class="en">LOCAL LLM</span></label>
     <select id="model"><option value="">読み込み中…</option></select></div>
    <div><button id="expand" type="button">✨ プロンプトに変換</button></div>
   </div>
   <div id="expandStatus" class="note"></div>
-  <label>プロンプト（変換結果がここに入る。手で直してもOK）<span class="en">FINAL PROMPT</span></label>
+  <label>プロンプト（編集OK）<span class="en">FINAL PROMPT</span></label>
   <textarea id="prompt" placeholder="Animate the IN frame: ..."></textarea>
-  <label>音声<span class="en">AUDIO</span></label>
-  <div class="row" style="margin-top:2px">
-   <label style="font-weight:400"><input id="voiceAudio" type="checkbox" checked> 🎙 音声を入れる</label>
-   <label style="font-weight:400"><input id="sfxAudio" type="checkbox" checked> 🔊 効果音を入れる</label>
+  <label style="margin-bottom:0">音声<span class="en">AUDIO</span></label>
+  <div class="row" style="margin-top:10px;align-items:center;min-height:24px">
+   <label style="font-weight:400;margin:0"><input id="voiceAudio" type="checkbox" checked> 🎙 音声</label>
+   <label style="font-weight:400;margin:0"><input id="sfxAudio" type="checkbox" checked> 🔊 効果音</label>
+   <span class="note" style="margin:0;align-self:center">両方オフ＝無音にゃん</span>
   </div>
-  <div class="note" style="margin-top:2px">両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。</div>
-  <div class="row" style="margin-top:10px;align-items:center">
+  <div class="row" style="margin-top:10px;align-items:center;min-height:24px">
    <label style="font-weight:700;margin:0"><input id="cinemaMode" type="checkbox"> 🎬 シネマモード</label>
-   <span class="note" id="cinemaNote" style="margin:0">ONでカメラ指定が現れるにゃん</span>
+   <span class="note" id="cinemaNote" style="margin:0">ONでカメラ指定</span>
   </div>
   <div id="cameraBox" style="display:none" aria-hidden="true">
    <div class="cameraShutter top" aria-hidden="true"></div>
@@ -2470,16 +3666,41 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
    <div class="cameraInner">
    <div class="camhead"><span class="camtitle">🎥 カメラ指定</span><span class="en" style="font:700 9px ui-monospace,Consolas,monospace;letter-spacing:.2em;color:var(--cyan)">CAMERA</span>
     <button id="cameraClear" type="button">クリア</button></div>
-   <div class="note" id="cameraNote" style="margin-top:6px">チェックしたカメラ・効果指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。効果（質感・時間/空気・特殊）は複数可で、選んだ効果だけ開始秒/終了秒と強さを指定できるにゃん（空欄=全編）。</div>
+   <div class="note" id="cameraNote" style="margin-top:6px">指定は自動でプロンプトへ。秒・強さは任意にゃん。</div>
    <div id="cameraCats"></div>
    <div id="effectTiming"></div>
    <div id="cameraSummary"></div>
    </div>
   </div>
+  <div class="row" style="margin-top:10px;align-items:center;min-height:24px">
+   <label style="font-weight:700;margin:0"><input id="storyboardMode" type="checkbox"> 🎞 絵コンテモード</label>
+   <span class="note" style="margin:0">画像＋説明→変換→生成にゃん</span>
+  </div>
+  <div id="storyboardBox" style="display:none">
+   <div class="sbhead"><span class="sbtitle">🎞 絵コンテ</span><span class="note" style="margin:0">画像は任意（最大8）にゃん</span></div>
+   <div id="sbCuts"></div>
+   <div class="sbtools">
+    <button id="sbAdd" type="button">＋ カット追加</button>
+    <button id="sbPromptize" type="button">✨ プロンプトへ変換</button>
+    <label style="font-weight:400;margin:0"><input id="sbUseOllama" type="checkbox" checked> Ollamaで整える</label>
+   </div>
+   <div id="sbStatus" class="note"></div>
+  </div>
+  <div id="projectBox">
+   <div class="sbhead"><span class="sbtitle">💾 プロジェクト</span><span class="note" style="margin:0">設定・画像・結果を保存にゃん</span></div>
+   <div class="projrow"><input id="projName" type="text" placeholder="プロジェクト名"><button id="projSave" type="button">💾 保存</button></div>
+   <div class="projrow"><select id="projList"><option value="">プロジェクトを選択</option></select><button id="projLoad" type="button">📂 読込</button></div>
+   <div class="sbtools">
+    <button id="projReport" type="button">📄 レポート</button>
+    <button id="projDelete" type="button">🗑 削除</button>
+    <button id="projRefresh" type="button">↻ 一覧更新</button>
+   </div>
+   <div id="projStatus" class="note"></div>
+  </div>
   <div class="row">
    <div><label>サイズ<span class="en">SIZE</span></label>
     <select id="size"><option>1024x576</option><option>1280x704</option><option>768x768</option><option>576x1024</option></select></div>
-   <div><label>秒数（1〜30秒）<span class="en">SECONDS</span></label>
+   <div><label>秒数<span class="en">SECONDS</span></label>
     <input id="seconds" type="number" min="1" max="30" step="0.5" value="5.2">
     <div id="framesNote"></div></div>
    <div><label>シード<span class="en">SEED</span></label>
@@ -2495,32 +3716,31 @@ label:has(#cinemaMode:checked){color:var(--cyan);text-shadow:0 0 12px rgba(0,229
  <!-- 03 OUTPUT -->
  <section class="panel pink output">
   <div class="phead"><span class="pnum">03</span><span class="ptitle">出力・キュー</span><span class="pen">OUTPUT / QUEUE</span></div>
-  <label>実行キー（変換にも生成にも使う）<span class="en">ACCESS KEY</span></label>
+  <label>実行キー<span class="en">ACCESS KEY</span></label>
   <input id="key" type="password" autocomplete="current-password" placeholder="実行キーを入れてにゃん">
   <div class="monitor"><div class="monitor-tag">OUTPUT MONITOR</div>
-   <div class="monitor-body" id="monitorBody"><div id="monitorPlaceholder">▷<span>完了した動画はここに出るにゃん<br>ジョブカードを押すと切り替わるにゃん</span></div><video id="monitorVideo" controls playsinline preload="metadata" style="display:none"></video><img id="monitorImg" class="outimg" style="display:none" alt=""></div>
-   <div class="monitor-cap" id="monitorCap"></div></div>
+   <div class="monitor-body" id="monitorBody"><div id="monitorPlaceholder">▷<span>完成動画がここに出るにゃん</span></div><video id="monitorVideo" controls playsinline preload="metadata" style="display:none"></video><img id="monitorImg" class="outimg" style="display:none" alt=""></div>
+   <div class="monitor-nav" id="monitorNav"></div>
+   <div class="monitor-cap" id="monitorCap"></div>
+   <div class="qcpanel" id="qcPanel"></div></div>
   <div class="upbox">
    <h2>アップスケール</h2>
-   <div class="note" style="margin-top:2px">Real-CUGAN（MIT・アニメ向け）で動画／画像を高解像度化するにゃん。完了ジョブカードの「⬆ アップスケール」からも同じ倍率で実行できるにゃん。</div>
-   <label>動画／画像ファイル<span class="en">SOURCE FILE</span></label>
+   <div class="note" style="margin-top:2px">Real-CUGANで高解像度化にゃん。</div>
+   <label>ファイル<span class="en">SOURCE FILE</span></label>
    <input id="upFile" type="file" accept="video/*,image/*">
    <label>倍率<span class="en">SCALE</span></label>
    <select id="upScale">
     <option value="2">2x</option><option value="3">3x</option><option value="4">4x</option>
-    <option value="fhd">FHD上限（長辺1920に合わせる）</option>
+    <option value="fhd">FHD上限</option>
    </select>
-   <button id="upGo" type="button">⬆ アップスケールする</button>
+   <button id="upGo" type="button">⬆ 実行</button>
   </div>
   <div id="queuePanel"><h2>キュー</h2><div id="queueList"></div></div>
   <div id="myJobs"><h2>投入したジョブ</h2><div id="myJobList"></div></div>
-  <div class="note">変換はPCのOllama（ローカルLLM）で、外部には送らないにゃん。生成開始時にLLMはVRAMから自動で降りるにゃん。<br>
-  目安：<b>1024×576・約5.2秒で約130秒</b>（実測）。秒数が長いほど時間も崩れリスクも増えるにゃん（15秒超は特に）。<br>
-  生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾<br>
-  過去ジョブは新しい5件だけ表示し、それより古い分は折り畳まれるにゃん。サーバーを再起動すると投入ジョブ（履歴・キュー）はクリアされるにゃん（保存先フォルダへコピー済みの完成ファイルは残るにゃん）。</div>
+  <div class="note">目安：<b>1024×576・5.2秒で約130秒</b>。キュー最大20件にゃん。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v37 CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v59 MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -2528,7 +3748,7 @@ const $=id=>document.getElementById(id);
 const isMioTheme=()=>document.body.dataset.theme==="mio";
 const PLAIN_MAP=[
  ["生成中だにゃん","生成中です"],["プロンプト変換中だにゃん","プロンプト変換中です"],
- ["空いてるよ、生成できるにゃん","空いています。生成できます"],
+ ["生成できるにゃん","空いています。生成できます"],
  ["状態が取れないにゃん","状態を取得できません"],
  ["実行キーを入れてにゃん","実行キーを入力してください"],
  ["日本語の指示を入れてにゃん","日本語の指示を入力してください"],
@@ -2590,7 +3810,35 @@ function pickLang(v){if(!v)return null;v=String(v);
 let LANG=pickLang(new URLSearchParams(location.search).get("lang"))
  ||pickLang(localStorage.getItem("telaLang"))||pickLang(navigator.language)||"ja";
 const EN_MAP=[
- ["IN／OUTフレーム＋参照画像＋プロンプトで、Windows PCのtela（MiniMax H3）が動画を作るにゃん","IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video."],
+ ["保存されるにゃん","Saved in this browser"],["IN／OUT＋参照＋プロンプトで動画生成にゃん","IN/OUT + references + prompt = video"],["生成できるにゃん","Ready to generate"],["完成品もここへ保存にゃん","Finished files also saved here"],
+ ["空欄＝ジョブ内のみ","Empty = job folder only"],["保存先を選択","Choose save folder"],["選択","Select"],
+ ["通常","Normal"],["🧑 人物強化","🧑 Identity lock"],["🎬 V2V動きトレース","🎬 V2V motion trace"],
+ ["動き元動画","Source video"],["キャラ画像（最大8）","Characters (max 8)"],["元の音声を使う","Keep source audio"],
+ ["置換相手を服・髪で指定にゃん。プロンプト空欄OK。","Describe who to replace by outfit/hair. Prompt may be empty."],
+ ["参照画像（最大8）","References (max 8)"],
+ ["通常＝IN→OUT／人物強化＝顔固定／V2V＝動き複製","Normal = IN→OUT / Identity = face lock / V2V = motion copy"],
+ ["参照1枚目＝人物、以降＝衣装・背景にゃん。","Ref #1 = person; rest = outfit/background."],
+ ["直近2分・2秒更新にゃん。","Last 2 min, updates every 2 s."],
+ ["簡単な指示（任意）","Idea (optional)"],["例：笑顔で手を振る。ゆっくり寄る","e.g. Waves with a smile. Slow push-in"],
+ ["🎙 セリフ（任意）","🎙 Dialogue (optional)"],
+ ["短いセリフが安定にゃん（3秒に1文）。音声は自動ON。","Short lines work best (1 per 3 s). Voice auto-ON."],
+ ["変換モデル","Conversion model"],["プロンプト（編集OK）","Prompt (editable)"],
+ ["🎙 音声","🎙 Voice"],["🔊 効果音","🔊 SFX"],["両方オフ＝無音にゃん","Both off = silent"],
+ ["ONでカメラ指定","ON = camera options"],
+ ["指定は自動でプロンプトへ。秒・強さは任意にゃん。","Choices go into the prompt. Timing/strength optional."],
+ ["画像＋説明→変換→生成にゃん","Images + notes → convert → generate"],
+ ["画像は任意（最大8）にゃん","Images optional (max 8)"],
+ ["💾 プロジェクト","💾 Project"],["設定・画像・結果を保存にゃん","Save settings, images & results"],
+ ["プロジェクト名","Project name"],["💾 保存","💾 Save"],["📂 読込","📂 Load"],["📄 レポート","📄 Report"],
+ ["プロジェクトを選択","Select project"],["秒数","Seconds"],["実行キー","Access key"],
+ ["完成動画がここに出るにゃん","Finished video appears here"],
+ ["Real-CUGANで高解像度化にゃん。","Upscale with Real-CUGAN."],["ファイル","File"],["FHD上限","FHD max"],["⬆ 実行","⬆ Run"],
+ ["目安：","Guide: "],["1024×576・5.2秒で約130秒","1024×576, 5.2 s ≈ 130 s"],["。キュー最大20件にゃん。",". Queue max 20."],
+ ["🆕 最新 ▶","🆕 Latest ▶"],["◀ 前","◀ Prev"],["次 ▶","Next ▶"],["🛠 QCで再生成","🛠 QC regenerate"],
+ ["セリフ","Line"],["開始秒","Start (s)"],["番目のキャラ説明"," character"],
+ ["💬 セリフ（任意）","💬 Line (optional)"],["簡単な説明","Short note"],["例：young woman","e.g. young woman"],
+ ["空欄=自動","blank = auto"],["空欄=開始","blank = start"],["効果の時間（空欄=全編）","Effect timing"],
+ ["IN／OUT＋参照＋プロンプトで動画生成にゃん","IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video."],
  ["選んだテーマはこのブラウザに保存されるにゃん","Your theme is saved in this browser."],
  ["言語もこのブラウザに保存されるにゃん","Your language is saved in this browser."],
  ["みお（全体背景・生成中は動くにゃん）","Mio (full background, animates while generating)"],
@@ -2604,6 +3852,26 @@ const EN_MAP=[
  ["🎬 V2V動きトレース（1番目=動き元動画、2番目以降=キャラ画像で置換）","🎬 V2V motion trace (1st = source video, rest = replacement characters)"],
  ["1番目：動き元の動画","1st: source motion video"],["2番目以降：キャラ画像（最大8枚）","2nd onward: character images (max 8)"],
  ["元動画の音声をそのまま使う","Keep the source video audio"],
+ ["🎙 セリフ（日本語・任意）","🎙 Dialogue (Japanese, optional)"],
+ ["話者・声・開始秒・セリフを入れると、公式形式でプロンプトの該当時間へそのまま入るにゃん。セリフはOllama変換で改変されず、音声は自動でONになるにゃん。短いセリフが安定するにゃん（目安：約3秒に1文）","Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s)."],
+ ["＋ セリフ追加","+ Add line"],
+ ["話者","Speaker"],
+ ["声の説明","Voice description"],
+ ["開始秒（任意）","Start (s, optional)"],
+ ["日本語セリフ（複数行OK）","Japanese line (multi-line OK)"],
+ ["例：young woman hero（英語推奨）","e.g. young woman hero (English recommended)"],
+ ["例：a bright, energetic voice","e.g. a bright, energetic voice"],
+ ["例：1.0（空欄=自動）","e.g. 1.0 (blank = auto)"],
+ ["例：変身！","e.g. 変身！"],
+ ["セリフ削除","Remove line"],
+ ["セリフは最大12行だにゃん","Dialogue is limited to 12 lines."],
+ ["カット開始からの秒（任意）","Seconds from cut start (optional)"],
+ ["0（空欄=カット開始）","0 (blank = cut start)"],
+ ["💬 このカットのセリフ（日本語・任意・複数行OK。例：行くぞ！）","💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)"],
+ ["秒数","Duration"],
+ ["自動","Auto"],
+ ["カット削除","Remove cut"],
+ ["画像を外す","Remove image"],
  ["🎙 音声を入れる","🎙 Include voice"],["🔊 効果音を入れる","🔊 Include sound effects"],
  ["🎥 カメラ指定","🎥 Camera"],["クリア","Clear"],
  ["両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。",
@@ -2622,6 +3890,17 @@ const EN_MAP=[
  ["例：メイド喫茶で笑顔で手を振って、最後にウインク。カメラはゆっくり寄る","e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in."],
  ["変換モデル（PCのOllama）","Conversion model (Ollama on this PC)"],["読み込み中…","Loading…"],
  ["✨ プロンプトに変換","✨ Convert to prompt"],
+ ["✨ プロンプトへ変換","✨ Convert to prompt"],
+ ["左に画像をドラッグ、右に簡単な説明とセリフ（空欄OK）。カット列をプロンプトへ変換して、通常の「▶ 生成する」で生成するにゃん","Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”."],
+ ["簡単な説明（例：白いスタジオで女性モデルが瓶の横で微笑む）","Short description (e.g. a woman smiles beside a bottle in a white studio)"],
+ ["💬 セリフ（任意・空欄OK。日本語で喋る。例：行くぞ！）","💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)"],
+ ["プロンプトへ変換中…","Converting to prompt…"],
+ ["プロンプトへ変換しました（","Converted to prompt ("],
+ ["プロンプトへ変換できませんでした: ","Could not convert to prompt: "],
+ ["説明文・時間区間・シネマ指定からプロンプトへ変換","Converted to prompt from descriptions, time ranges and cinema choices"],
+ ["Ollama変換に失敗したため、説明文から直接プロンプトへ変換しました: ","Ollama conversion failed, so converted directly from the descriptions: "],
+ ["Ollama変換（","Ollama conversion ("],
+ ["）+絵コンテ確定ブロック",") + fixed storyboard block"],
  ["プロンプト（変換結果がここに入る。手で直してもOK）","Prompt (conversion result lands here; edit freely)"],
  ["サイズ","Size"],["秒数（1〜30秒）","Duration (1–30 s)"],["シード","Seed"],
  ["▶ 生成する","▶ Generate"],["➕ キューに追加する","➕ Add to queue"],
@@ -2629,8 +3908,11 @@ const EN_MAP=[
  ["実行キー（変換にも生成にも使う）","Access key (for conversion & generation)"],
  ["実行キーを入れてにゃん","Enter the access key"],["実行キーを入力してください","Enter the access key"],
  ["完了した動画はここに出るにゃん","Finished videos appear here."],
- ["ジョブカードを押すと切り替わるにゃん","Click a job card to switch."],
+ ["左右ボタンで前後の動画とQCを見られるにゃん","Click a job card to switch."],
  ["最新完成を表示中だにゃん","Showing the latest finished job."],
+ ["◀ 前の動画","◀ Previous"],["次の動画 ▶","Next ▶"],
+ ["🆕 新しい完成へ ▶","🆕 Jump to newest ▶"],
+ ["新しい完成があるにゃん（QCは保持中）","A newer video finished (QC kept)"],
  ["選択したジョブを表示中だにゃん","Showing the selected job."],
  ["キュー","Queue"],["投入したジョブ","Your jobs"],
  ["過去のジョブを表示（","Show older jobs ("],["過去のジョブを折り畳む（","Hide older jobs ("],["件）",")"],
@@ -2643,7 +3925,7 @@ const EN_MAP=[
  ["生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾",
   "Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes."],
  ["生成中だにゃん","Generating"],["プロンプト変換中だにゃん","Converting prompt"],
- ["空いてるよ、生成できるにゃん","Idle — ready to generate"],["状態が取れないにゃん","Status unavailable"],
+ ["生成できるにゃん","Idle — ready to generate"],["状態が取れないにゃん","Status unavailable"],
  ["サーバーに届いてないかも","Cannot reach the server"],
  ["キュー待ち","queue "],["件"," jobs"],["経過","elapsed "],["秒"," s"],
  ["キューに追加できるにゃん","You can add jobs to the queue"],
@@ -2660,7 +3942,7 @@ const EN_MAP=[
  ["番目）。続けて次のジョブも投入できるにゃん", "). You can queue the next job right away."],
  ["生成を開始するにゃん🐾 生成中でも次のジョブをキューに投入できるにゃん","Generation started. You can queue more jobs while it runs."],
  ["実行中","Running"],["待ち","Waiting #"],["取り消し済み","Cancelled"],["取り消し","Cancel"],
- ["この待ちジョブを取り消す","Cancel this waiting job"],["完了","Done"],["エラー","Error"],
+ ["この待ちジョブを取り消す","Cancel this waiting job"],["🗑 生成中でも削除する","🗑 Delete even while generating"],["🗑 このジョブを削除","🗑 Delete this job"],["🗑 削除","🗑 Delete"],["完了","Done"],["エラー","Error"],
  ["⬇ 動画をダウンロード","⬇ Download video"],["ログ","Log"],["番目",""],
  ["フレーム（24fps）"," frames (24 fps)"],["番目のキャラ説明（元動画の誰と置き換えるか）"," character description (who they replace)"],
  ["例: the ","e.g. the "],
@@ -2688,7 +3970,21 @@ const EN_MAP=[
  ["💾 SAVE FOLDER / 保存先","💾 SAVE FOLDER"],["クリア","Clear"],
  ["例：D:\\tela\\outputs（空欄ならジョブフォルダのみ）","e.g. D:\\tela\\outputs (empty = job folder only)"],
  ["完了した動画／画像をここへもコピーするにゃん（このブラウザに保存）","Finished videos/images are also copied here (saved in this browser)"],
- ["システム","System"],["直近約2分の推移だにゃん（2秒ごと更新）。生成中はGPU／VRAMが跳ね上がるにゃん。",
+ ["システム","System"],["VRAM（GPU全体）","VRAM (whole GPU)"],
+ ["使用GPU","GPU device"],["自動（0番）","Auto (device 0)"],
+ ["複数GPUでは生成に使う1枚を選べるにゃん。","With multiple GPUs, pick the one used for generation."],
+ ["モデル","Models"],["確認中…","Checking…"],
+ ["⬇ 不足モデルをダウンロード","⬇ Download missing models"],
+ ["モデルは全部揃ってるにゃん","All models are ready"],
+ ["不足","Missing"],["ダウンロード中","Downloading"],
+ ["ダウンロード失敗: ","Download failed: "],
+ ["ダウンロード完了にゃん🐾","Download complete"],
+ ["FL2VA本体（通常/IN・OUT）","FL2VA main (normal / IN·OUT)"],
+ ["Ref2VA本体（人物強化/V2V）","Ref2VA main (identity / V2V)"],
+ ["テキストエンコーダー Qwen3-VL 32B","Text encoder Qwen3-VL 32B"],
+ ["映像VAE","Video VAE"],["音声VAE","Audio VAE"],
+ ["FL2V Turbo LoRA（8step）","FL2V Turbo LoRA (8-step)"],
+ ["Ref2V Turbo LoRA（4step）","Ref2V Turbo LoRA (4-step)"],["直近約2分の推移だにゃん（2秒ごと更新）。生成中はGPU／VRAMが跳ね上がるにゃん。",
   "Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating."],
  ["アップスケール","Upscale"],["動画／画像ファイル","Video / image file"],["倍率","Scale"],
  ["FHD上限（長辺1920に合わせる）","Fit FHD (long edge 1920)"],
@@ -2714,14 +4010,69 @@ const EN_MAP=[
  ["⬆ 上へ","⬆ Up"],["💽 ドライブ","💽 Drives"],["キャンセル","Cancel"],
  ["このフォルダを選択","Select this folder"],["フォルダがありません","No folders"],
  ["フォルダを開けないにゃん","Cannot open folder"],
+ ["🛠 QCで再生成","🛠 Regenerate with QC fixes"],["修正方向","Fix direction"],
+ ["新しいシード","New seed"],["同じシード","Same seed"],["シード","Seed"],
+ ["投入中…","Queueing…"],["再生成エラー: ","Regeneration error: "],
+ ["修正方向の指摘はないにゃん（再生成は不要だにゃん）","No fixable issues found (no need to regenerate)"],
+ ["顔・手の動きを小さくゆっくりに","Smaller, slower face/hand movement"],
+ ["シャープで輪郭くっきり","Sharper focus, crisper edges"],
+ ["文字・ロゴなしを強化","Stronger no-text / no-logo"],
+ ["黒フレームなし・明るく","No black frames, brighter"],
+ ["明るさを上げる","Raise brightness"],
+ ["止まらず動き続ける","Keep moving, no freeze"],
+ ["急変・カットなしで滑らかに","Smooth, no sudden changes or cuts"],
+ ["音声をしっかり入れる","Make sure audio is included"],
+ ["QC指摘で再生成をキューに入れたにゃん🐾 修正方向: ","Queued a QC-fix regeneration. Fixes: "],
 ];
 const TRANS={"zh-CN":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT帧+参考图+提示词——这台 Windows PC 上的 tela (MiniMax H3) 为你生成视频。"],["Your theme is saved in this browser.","主题已保存在此浏览器中。"],["Your language is saved in this browser.","语言已保存在此浏览器中。"],["Mio (full background, animates while generating)","Mio（全背景，生成时动画）"],["Simple cyber (no character)","简约赛博（无角色）"],["Bright & simple","明亮简约"],["Pastel","粉彩"],["Matte black","哑光黑"],["saved in this browser","已保存在此浏览器中"],["Cyber (no character)","赛博（无角色）"],["Noir","黑色"],["⚙ SETTINGS / Theme","⚙ 设置 / 主题"],["🌐 LANGUAGE","🌐 语言"],["Checking status…","正在检查状态…"],["Input","输入素材"],["Prompt","提示词"],["Output & Queue","输出与队列"],["Normal (IN/OUT frame + reference images)","普通（IN/OUT帧+参考图）"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 人物固定（强力固定参考图的脸、头发和体型）"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V 动作追踪（第1个=源视频，其余=替换角色）"],["1st: source motion video","第1个：源动作视频"],["2nd onward: character images (max 8)","第2个起：角色图片（最多8张）"],["Keep the source video audio","保留源视频音频"],["In each character description, write who in the source video they replace (e.g. ","在每个角色说明中写明要替换源视频中的谁（例如 "],["IN frame","IN帧"],["OUT frame","OUT帧"],["Reference images (max 8)","参考图片（最多8张）"],["Normal = IN→OUT change, references guide the look","普通 = IN→OUT变化，参考图辅助外观"],["Identity lock = strongly fix face, hair & body from reference #1","人物固定 = 强力固定参考图 #1 的脸、头发和体型"],["V2V = trace the source motion & camera onto other characters","V2V = 将源动作与镜头追踪到其他角色"],["#1 = identity lock","#1 = 人物固定"],["Simple idea (optional)","简单想法（可选）"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","例如：她在女仆咖啡馆微笑挥手，最后眨眼。镜头缓慢推近。"],["Conversion model (Ollama on this PC)","转换模型（此 PC 上的 Ollama）"],["Loading…","加载中…"],["✨ Convert to prompt","✨ 转换为提示词"],["Prompt (conversion result lands here; edit freely)","提示词（转换结果在此，可自由编辑）"],["Size","尺寸"],["Duration (1–30 s)","时长（1–30 秒）"],["Seed","种子"],["▶ Generate","▶ 生成"],["➕ Add to queue","➕ 加入队列"],["Idea","想法"],["Convert & check","转换与检查"],["Generate / queue","生成 / 队列"],["Preview & download","预览与下载"],["Access key (for conversion & generation)","访问密钥（用于转换与生成）"],["Enter the access key","输入访问密钥"],["Finished videos appear in the job cards below with","完成的视频会出现在下方任务卡中，包含"],["preview + download.","预览 + 下载。"],["Queue","队列"],["Your jobs","你的任务"],["Guide: ","参考："],["1024×576, ~5.2 s ≈ 130 s","1024×576，约5.2秒 ≈ 130秒"],["Generating","生成中"],["Converting prompt","正在转换提示词"],["Idle — ready to generate","空闲 — 可以生成"],["Status unavailable","状态不可用"],["Cannot reach the server","无法连接服务器"],["queue ","队列 "],[" jobs"," 个任务"],["elapsed ","已用 "],[" s"," 秒"],["You can add jobs to the queue","可以把任务加入队列"],["Ollama is converting. You can still queue jobs.","Ollama 正在转换。仍可加入队列。"],["Enter an idea first","先输入想法"],["Enter a prompt first","先输入提示词"],["Choose the source video first","先选择源视频"],["Choose at least one character image","至少选择一张角色图片"],["No Ollama model found (auto-start will be tried on conversion)","未找到 Ollama 模型（转换时会尝试自动启动）"],["Could not list models (auto-start will be tried on conversion)","无法列出模型（转换时会尝试自动启动）"],["Converting… ","转换中… "],["first run takes longer to load the model","首次运行加载模型需要更久"],["Conversion done (","转换完成（"],[" ). Check it, then press “▶ Generate”."," ）。检查后按“▶ 生成”。"],["Conversion error: ","转换错误： "],["Cancel error: ","取消错误： "],["Submit error: ","提交错误： "],["Queued. ","已加入队列。"],[" job(s) ahead (position "," 个任务在前面（位置 "],["Generation started. You can queue more jobs while it runs.","生成已开始。运行中可继续加入队列。"],["Running","运行中"],["Waiting #","等待 #"],["Cancelled","已取消"],["Cancel","取消"],["Cancel this waiting job","取消此等待任务"],["Done","完成"],["Error","错误"],["⬇ Download video","⬇ 下载视频"],["Log","日志"],[" frames (24 fps)"," 帧（24 fps）"],[" character description (who they replace)"," 号角色说明（要替换谁）"],["e.g. the ","例如 the "],["this UI","此 UI"],["another tela","另一个 tela"],["Waiting to start","等待开始"],["Model loaded · generating","模型已加载 · 生成中"],["Decoding","解码中"],["Loading model","加载模型中"],["Analyzing prompt","分析提示词中"],["Waiting for external generation","等待外部生成"],["Waiting for external generation: ","等待外部生成： "],["External generation finished — starting now","外部生成完成 — 现在开始"],["Identity-lock mode (Ref2VA, reference #1 = person)","人物固定模式（Ref2VA，参考图 #1 = 人物）"],["Added identity-lock wording (face, hair length, body)","已添加人物固定描述（脸、发长、体型）"],["Ollama model unloaded: ","Ollama 模型已卸载： "],["tela render started","tela render 已开始"],["Wrong access key","访问密钥错误"],["Job not found","未找到任务"],["Not finished yet","尚未完成"],["Not in the queue, so it cannot be cancelled","不在队列中，无法取消"],["Broken JSON","JSON 损坏"],["An idea is required","需要输入想法"],["Idea must be 4000 characters or less","想法不能超过 4000 字"],["A prompt is required","需要提示词"],["V2V needs a source video first","V2V 需要先提供源视频"],["V2V needs at least one character image","V2V 至少需要一张角色图片"],["Queue is full (max ","队列已满（最大 "],["please wait a bit","请稍等"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","无法连接 Ollama。请在此 PC 启动 Ollama 后重试。"],["Ollama returned an empty reply. Convert again.","Ollama 返回为空。请重新转换。"],[" is not on this PC. Available: "," 不在此 PC 上。可用： "],["Model ","模型 "],["tela exit code ","tela 退出码 "],[". Check the end of the log.","。请查看日志末尾。"],["Mode","模式"],["Settings","设置"],["💾 SAVE FOLDER","💾 保存文件夹"],["Clear","清除"],["e.g. D:\\tela\\outputs (empty = job folder only)","例如 D:\\\\tela\\\\outputs（空 = 仅任务文件夹）"],["Finished videos/images are also copied here (saved in this browser)","完成的视频/图片也会复制到这里（保存在此浏览器）"],["System","系统"],["Upscale","放大"],["Video / image file","视频 / 图片文件"],["Scale","倍率"],["Fit FHD (long edge 1920)","适配 FHD（长边 1920）"],["⬆ Upscale","⬆ 放大"],["Choose a video/image to upscale","选择要放大的视频/图片"],["Upscale started","放大已开始"],["Preparing upscale","准备放大中"],["Extracting frames","提取帧中"],["Upscaling","放大中"],["Re-encoding","重新编码中"],["Copied to save folder: ","已复制到保存文件夹： "],["Save-folder copy failed (job itself done): ","保存文件夹复制失败（任务本身已完成）： "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","此 PC 上没有 Real-CUGAN。请检查 D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","未找到源完成任务"],["Upscale source must be a video or image file","放大源必须是视频或图片文件"],["File must be 200 MB or less","文件不能超过 200 MB"],["Invalid save-folder path","保存文件夹路径无效"],["Save folder must be an absolute path like D:\\tela\\outputs","保存文件夹必须是 D:\\\\tela\\\\outputs 这样的绝对路径"],["Save folder cannot contain ..","保存文件夹不能包含 .."],["Idle — ready","空闲 — 就绪"],["Converting","转换中"],["⬇ Download image","⬇ 下载图片"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.","）。在左右之外加上服装/发型细节可减少混淆。提示词可留空。时长跟随源视频。"],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change.","（保留脸、发长和体型）；第2张起 = 服装/道具/背景。放入IN→OUT帧后，动作会朝该变化前进。"],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","转换在此 PC 的 Ollama（本地 LLM）上运行，不会发送到外部。生成开始时 LLM 会从 VRAM 卸载。"],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s).","（实测）。时长越长，耗时和崩坏风险越高（尤其超过15秒）。"],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","生成中也可点“➕ 加入队列”投入下一个任务，按顺序自动执行（最多等待20个，可取消）。ComfyUI 或另一个 tela 忙时，你的任务会等它结束。"],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","最近约2分钟（每2秒更新）。生成时 GPU/VRAM 会飙升。"],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","用 Real-CUGAN（MIT、动漫优化）放大视频/图片。完成任务卡上的“⬆ 放大”以相同倍率运行。"]],"zh-TW":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT幀+參考圖+提示詞——這台 Windows PC 上的 tela (MiniMax H3) 為你生成影片。"],["Your theme is saved in this browser.","主題已儲存在此瀏覽器中。"],["Your language is saved in this browser.","語言已儲存在此瀏覽器中。"],["Mio (full background, animates while generating)","Mio（全背景，生成時動畫）"],["Simple cyber (no character)","簡約賽博（無角色）"],["Bright & simple","明亮簡約"],["Pastel","粉彩"],["Matte black","霧面黑"],["saved in this browser","已儲存在此瀏覽器中"],["Cyber (no character)","賽博（無角色）"],["Noir","黑色"],["⚙ SETTINGS / Theme","⚙ 設定 / 主題"],["🌐 LANGUAGE","🌐 語言"],["Checking status…","正在檢查狀態…"],["Input","輸入素材"],["Prompt","提示詞"],["Output & Queue","輸出與佇列"],["Normal (IN/OUT frame + reference images)","普通（IN/OUT幀+參考圖）"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 人物固定（強力固定參考圖的臉、頭髮和體型）"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V 動作追蹤（第1個=來源影片，其餘=替換角色）"],["1st: source motion video","第1個：來源動作影片"],["2nd onward: character images (max 8)","第2個起：角色圖片（最多8張）"],["Keep the source video audio","保留來源影片音訊"],["In each character description, write who in the source video they replace (e.g. ","在每個角色說明中寫明要替換來源影片中的誰（例如 "],["IN frame","IN幀"],["OUT frame","OUT幀"],["Reference images (max 8)","參考圖片（最多8張）"],["Normal = IN→OUT change, references guide the look","普通 = IN→OUT變化，參考圖輔助外觀"],["Identity lock = strongly fix face, hair & body from reference #1","人物固定 = 強力固定參考圖 #1 的臉、頭髮和體型"],["V2V = trace the source motion & camera onto other characters","V2V = 將來源動作與鏡頭追蹤到其他角色"],["#1 = identity lock","#1 = 人物固定"],["Simple idea (optional)","簡單想法（可選）"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","例如：她在女僕咖啡館微笑揮手，最後眨眼。鏡頭緩慢推近。"],["Conversion model (Ollama on this PC)","轉換模型（此 PC 上的 Ollama）"],["Loading…","載入中…"],["✨ Convert to prompt","✨ 轉換為提示詞"],["Prompt (conversion result lands here; edit freely)","提示詞（轉換結果在此，可自由編輯）"],["Size","尺寸"],["Duration (1–30 s)","時長（1–30 秒）"],["Seed","種子"],["▶ Generate","▶ 生成"],["➕ Add to queue","➕ 加入佇列"],["Idea","想法"],["Convert & check","轉換與檢查"],["Generate / queue","生成 / 佇列"],["Preview & download","預覽與下載"],["Access key (for conversion & generation)","存取金鑰（用於轉換與生成）"],["Enter the access key","輸入存取金鑰"],["Finished videos appear in the job cards below with","完成的影片會出現在下方任務卡中，包含"],["preview + download.","預覽 + 下載。"],["Queue","佇列"],["Your jobs","你的任務"],["Guide: ","參考："],["1024×576, ~5.2 s ≈ 130 s","1024×576，約5.2秒 ≈ 130秒"],["Generating","生成中"],["Converting prompt","正在轉換提示詞"],["Idle — ready to generate","閒置 — 可以生成"],["Status unavailable","狀態無法取得"],["Cannot reach the server","無法連接伺服器"],["queue ","佇列 "],[" jobs"," 個任務"],["elapsed ","已用 "],[" s"," 秒"],["You can add jobs to the queue","可以把任務加入佇列"],["Ollama is converting. You can still queue jobs.","Ollama 正在轉換。仍可加入佇列。"],["Enter an idea first","先輸入想法"],["Enter a prompt first","先輸入提示詞"],["Choose the source video first","先選擇來源影片"],["Choose at least one character image","至少選擇一張角色圖片"],["No Ollama model found (auto-start will be tried on conversion)","未找到 Ollama 模型（轉換時會嘗試自動啟動）"],["Could not list models (auto-start will be tried on conversion)","無法列出模型（轉換時會嘗試自動啟動）"],["Converting… ","轉換中… "],["first run takes longer to load the model","首次執行載入模型需要更久"],["Conversion done (","轉換完成（"],[" ). Check it, then press “▶ Generate”."," ）。檢查後按「▶ 生成」。"],["Conversion error: ","轉換錯誤： "],["Cancel error: ","取消錯誤： "],["Submit error: ","提交錯誤： "],["Queued. ","已加入佇列。"],[" job(s) ahead (position "," 個任務在前面（位置 "],["Generation started. You can queue more jobs while it runs.","生成已開始。執行中可繼續加入佇列。"],["Running","執行中"],["Waiting #","等待 #"],["Cancelled","已取消"],["Cancel","取消"],["Cancel this waiting job","取消此等待任務"],["Done","完成"],["Error","錯誤"],["⬇ Download video","⬇ 下載影片"],["Log","日誌"],[" frames (24 fps)"," 幀（24 fps）"],[" character description (who they replace)"," 號角色說明（要替換誰）"],["e.g. the ","例如 the "],["this UI","此 UI"],["another tela","另一個 tela"],["Waiting to start","等待開始"],["Model loaded · generating","模型已載入 · 生成中"],["Decoding","解碼中"],["Loading model","載入模型中"],["Analyzing prompt","分析提示詞中"],["Waiting for external generation","等待外部生成"],["Waiting for external generation: ","等待外部生成： "],["External generation finished — starting now","外部生成完成 — 現在開始"],["Identity-lock mode (Ref2VA, reference #1 = person)","人物固定模式（Ref2VA，參考圖 #1 = 人物）"],["Added identity-lock wording (face, hair length, body)","已新增人物固定描述（臉、髮長、體型）"],["Ollama model unloaded: ","Ollama 模型已卸載： "],["tela render started","tela render 已開始"],["Wrong access key","存取金鑰錯誤"],["Job not found","未找到任務"],["Not finished yet","尚未完成"],["Not in the queue, so it cannot be cancelled","不在佇列中，無法取消"],["Broken JSON","JSON 損壞"],["An idea is required","需要輸入想法"],["Idea must be 4000 characters or less","想法不能超過 4000 字"],["A prompt is required","需要提示詞"],["V2V needs a source video first","V2V 需要先提供來源影片"],["V2V needs at least one character image","V2V 至少需要一張角色圖片"],["Queue is full (max ","佇列已滿（最大 "],["please wait a bit","請稍等"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","無法連接 Ollama。請在此 PC 啟動 Ollama 後重試。"],["Ollama returned an empty reply. Convert again.","Ollama 回傳為空。請重新轉換。"],[" is not on this PC. Available: "," 不在此 PC 上。可用： "],["Model ","模型 "],["tela exit code ","tela 結束碼 "],[". Check the end of the log.","。請查看日誌末尾。"],["Mode","模式"],["Settings","設定"],["💾 SAVE FOLDER","💾 儲存資料夾"],["Clear","清除"],["e.g. D:\\tela\\outputs (empty = job folder only)","例如 D:\\\\tela\\\\outputs（空 = 僅任務資料夾）"],["Finished videos/images are also copied here (saved in this browser)","完成的影片/圖片也會複製到這裡（儲存在此瀏覽器）"],["System","系統"],["Upscale","放大"],["Video / image file","影片 / 圖片檔案"],["Scale","倍率"],["Fit FHD (long edge 1920)","符合 FHD（長邊 1920）"],["⬆ Upscale","⬆ 放大"],["Choose a video/image to upscale","選擇要放大的影片/圖片"],["Upscale started","放大已開始"],["Preparing upscale","準備放大中"],["Extracting frames","擷取幀中"],["Upscaling","放大中"],["Re-encoding","重新編碼中"],["Copied to save folder: ","已複製到儲存資料夾： "],["Save-folder copy failed (job itself done): ","儲存資料夾複製失敗（任務本身已完成）： "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","此 PC 上沒有 Real-CUGAN。請檢查 D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","未找到來源完成任務"],["Upscale source must be a video or image file","放大來源必須是影片或圖片檔案"],["File must be 200 MB or less","檔案不能超過 200 MB"],["Invalid save-folder path","儲存資料夾路徑無效"],["Save folder must be an absolute path like D:\\tela\\outputs","儲存資料夾必須是 D:\\\\tela\\\\outputs 這樣的絕對路徑"],["Save folder cannot contain ..","儲存資料夾不能包含 .."],["Idle — ready","閒置 — 就緒"],["Converting","轉換中"],["⬇ Download image","⬇ 下載圖片"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.","）。在左右之外加上服裝/髮型細節可減少混淆。提示詞可留空。時長跟隨來源影片。"],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change.","（保留臉、髮長和體型）；第2張起 = 服裝/道具/背景。放入IN→OUT幀後，動作會朝該變化前進。"],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","轉換在此 PC 的 Ollama（本地 LLM）上執行，不會傳送到外部。生成開始時 LLM 會從 VRAM 卸載。"],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s).","（實測）。時長越長，耗時和崩壞風險越高（尤其超過15秒）。"],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","生成中也可點「➕ 加入佇列」投入下一個任務，按順序自動執行（最多等待20個，可取消）。ComfyUI 或另一個 tela 忙時，你的任務會等它結束。"],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","最近約2分鐘（每2秒更新）。生成時 GPU/VRAM 會飆升。"],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","用 Real-CUGAN（MIT、動畫最佳化）放大影片/圖片。完成任務卡上的「⬆ 放大」以相同倍率執行。"]],"ko":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT 프레임 + 참조 이미지 + 프롬프트 — 이 Windows PC의 tela(MiniMax H3)가 영상을 생성합니다."],["Your theme is saved in this browser.","테마가 이 브라우저에 저장되었습니다."],["Your language is saved in this browser.","언어가 이 브라우저에 저장되었습니다."],["Mio (full background, animates while generating)","Mio(전체 배경, 생성 중 애니메이션)"],["Simple cyber (no character)","심플 사이버(캐릭터 없음)"],["Bright & simple","밝고 심플"],["Pastel","파스텔"],["Matte black","무광 블랙"],["saved in this browser","이 브라우저에 저장됨"],["Cyber (no character)","사이버(캐릭터 없음)"],["Noir","누아르"],["⚙ SETTINGS / Theme","⚙ 설정 / 테마"],["🌐 LANGUAGE","🌐 언어"],["Checking status…","상태 확인 중…"],["Input","입력 소재"],["Prompt","프롬프트"],["Output & Queue","출력 및 대기열"],["Normal (IN/OUT frame + reference images)","일반(IN/OUT 프레임 + 참조 이미지)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 인물 고정(참조 이미지의 얼굴·머리·체형을 강하게 고정)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V 모션 트레이스(1번째=원본 영상, 나머지=교체 캐릭터)"],["1st: source motion video","1번째: 원본 모션 영상"],["2nd onward: character images (max 8)","2번째부터: 캐릭터 이미지(최대 8장)"],["Keep the source video audio","원본 영상 오디오 유지"],["In each character description, write who in the source video they replace (e.g. ","각 캐릭터 설명에 원본 영상의 누구를 교체할지 쓰세요(예: "],["IN frame","IN 프레임"],["OUT frame","OUT 프레임"],["Reference images (max 8)","참조 이미지(최대 8장)"],["Normal = IN→OUT change, references guide the look","일반 = IN→OUT 변화, 참조로 외형 보조"],["Identity lock = strongly fix face, hair & body from reference #1","인물 고정 = 참조 #1의 얼굴·머리·체형 강하게 고정"],["V2V = trace the source motion & camera onto other characters","V2V = 원본 모션과 카메라를 다른 캐릭터로 트레이스"],["#1 = identity lock","#1 = 인물 고정"],["Simple idea (optional)","간단한 아이디어(선택)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","예: 메이드 카페에서 미소로 손을 흔들고 마지막에 윙크. 카메라 천천히 줌인."],["Conversion model (Ollama on this PC)","변환 모델(이 PC의 Ollama)"],["Loading…","로딩 중…"],["✨ Convert to prompt","✨ 프롬프트로 변환"],["Prompt (conversion result lands here; edit freely)","프롬프트(변환 결과가 여기에 표시, 자유 편집)"],["Size","크기"],["Duration (1–30 s)","길이(1–30초)"],["Seed","시드"],["▶ Generate","▶ 생성"],["➕ Add to queue","➕ 대기열에 추가"],["Idea","아이디어"],["Convert & check","변환 및 확인"],["Generate / queue","생성 / 대기열"],["Preview & download","미리보기 및 다운로드"],["Access key (for conversion & generation)","액세스 키(변환 및 생성용)"],["Enter the access key","액세스 키 입력"],["Finished videos appear in the job cards below with","완료된 영상은 아래 작업 카드에"],["preview + download.","미리보기 + 다운로드로 표시됩니다."],["Queue","대기열"],["Your jobs","내 작업"],["Guide: ","참고: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, 약 5.2초 ≈ 130초"],["Generating","생성 중"],["Converting prompt","프롬프트 변환 중"],["Idle — ready to generate","대기 중 — 생성 가능"],["Status unavailable","상태를 가져올 수 없음"],["Cannot reach the server","서버에 연결할 수 없음"],["queue ","대기열 "],[" jobs","개 작업"],["elapsed ","경과 "],[" s","초"],["You can add jobs to the queue","작업을 대기열에 추가할 수 있습니다"],["Ollama is converting. You can still queue jobs.","Ollama가 변환 중입니다. 대기열 추가는 가능합니다."],["Enter an idea first","먼저 아이디어를 입력하세요"],["Enter a prompt first","먼저 프롬프트를 입력하세요"],["Choose the source video first","먼저 원본 영상을 선택하세요"],["Choose at least one character image","캐릭터 이미지를 최소 1장 선택하세요"],["No Ollama model found (auto-start will be tried on conversion)","Ollama 모델을 찾을 수 없음(변환 시 자동 시작 시도)"],["Could not list models (auto-start will be tried on conversion)","모델 목록을 가져올 수 없음(변환 시 자동 시작 시도)"],["Converting… ","변환 중… "],["first run takes longer to load the model","첫 실행은 모델 로딩으로 더 오래 걸립니다"],["Conversion done (","변환 완료("],[" ). Check it, then press “▶ Generate”."," ). 확인 후 “▶ 생성”을 누르세요."],["Conversion error: ","변환 오류: "],["Cancel error: ","취소 오류: "],["Submit error: ","제출 오류: "],["Queued. ","대기열에 추가했습니다. "],[" job(s) ahead (position ","개 작업이 앞에 있습니다(위치 "],["Generation started. You can queue more jobs while it runs.","생성이 시작되었습니다. 실행 중에도 대기열에 추가할 수 있습니다."],["Running","실행 중"],["Waiting #","대기 #"],["Cancelled","취소됨"],["Cancel","취소"],["Cancel this waiting job","이 대기 작업 취소"],["Done","완료"],["Error","오류"],["⬇ Download video","⬇ 영상 다운로드"],["Log","로그"],[" frames (24 fps)"," 프레임(24 fps)"],[" character description (who they replace)","번 캐릭터 설명(누구를 교체하는지)"],["e.g. the ","예: the "],["this UI","이 UI"],["another tela","다른 tela"],["Waiting to start","시작 대기"],["Model loaded · generating","모델 로딩 완료 · 생성 중"],["Decoding","디코딩 중"],["Loading model","모델 로딩 중"],["Analyzing prompt","프롬프트 분석 중"],["Waiting for external generation","외부 생성 대기"],["Waiting for external generation: ","외부 생성 대기: "],["External generation finished — starting now","외부 생성 완료 — 지금 시작"],["Identity-lock mode (Ref2VA, reference #1 = person)","인물 고정 모드(Ref2VA, 참조 #1 = 인물)"],["Added identity-lock wording (face, hair length, body)","인물 고정 문구 추가됨(얼굴·머리 길이·체형)"],["Ollama model unloaded: ","Ollama 모델 언로드: "],["tela render started","tela render 시작"],["Wrong access key","액세스 키가 틀렸습니다"],["Job not found","작업을 찾을 수 없음"],["Not finished yet","아직 완료되지 않음"],["Not in the queue, so it cannot be cancelled","대기열에 없어 취소할 수 없음"],["Broken JSON","JSON이 손상됨"],["An idea is required","아이디어가 필요합니다"],["Idea must be 4000 characters or less","아이디어는 4000자 이하여야 합니다"],["A prompt is required","프롬프트가 필요합니다"],["V2V needs a source video first","V2V에는 먼저 원본 영상이 필요합니다"],["V2V needs at least one character image","V2V에는 캐릭터 이미지가 최소 1장 필요합니다"],["Queue is full (max ","대기열이 가득 찼습니다(최대 "],["please wait a bit","잠시 기다려 주세요"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Ollama에 연결할 수 없습니다. 이 PC에서 Ollama를 시작하고 다시 시도하세요."],["Ollama returned an empty reply. Convert again.","Ollama가 빈 응답을 반환했습니다. 다시 변환하세요."],[" is not on this PC. Available: "," 이(가) 이 PC에 없습니다. 사용 가능: "],["Model ","모델 "],["tela exit code ","tela 종료 코드 "],[". Check the end of the log.",". 로그 끝을 확인하세요."],["Mode","모드"],["Settings","설정"],["💾 SAVE FOLDER","💾 저장 폴더"],["Clear","지우기"],["e.g. D:\\tela\\outputs (empty = job folder only)","예: D:\\\\tela\\\\outputs(비어 있으면 작업 폴더만)"],["Finished videos/images are also copied here (saved in this browser)","완료된 영상/이미지도 여기에 복사됩니다(이 브라우저에 저장)"],["System","시스템"],["Upscale","업스케일"],["Video / image file","영상 / 이미지 파일"],["Scale","배율"],["Fit FHD (long edge 1920)","FHD 맞춤(긴 변 1920)"],["⬆ Upscale","⬆ 업스케일"],["Choose a video/image to upscale","업스케일할 영상/이미지 선택"],["Upscale started","업스케일 시작"],["Preparing upscale","업스케일 준비 중"],["Extracting frames","프레임 추출 중"],["Upscaling","업스케일 중"],["Re-encoding","재인코딩 중"],["Copied to save folder: ","저장 폴더에 복사됨: "],["Save-folder copy failed (job itself done): ","저장 폴더 복사 실패(작업 자체는 완료): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","이 PC에 Real-CUGAN이 없습니다. D:\\\\tela\\\\tools\\\\realcugan 확인"],["Source finished job not found","원본 완료 작업을 찾을 수 없음"],["Upscale source must be a video or image file","업스케일 원본은 영상 또는 이미지 파일이어야 합니다"],["File must be 200 MB or less","파일은 200MB 이하여야 합니다"],["Invalid save-folder path","저장 폴더 경로가 잘못됨"],["Save folder must be an absolute path like D:\\tela\\outputs","저장 폴더는 D:\\\\tela\\\\outputs 같은 절대 경로여야 합니다"],["Save folder cannot contain ..","저장 폴더에 ..를 사용할 수 없음"],["Idle — ready","대기 중 — 준비 완료"],["Converting","변환 중"],["⬇ Download image","⬇ 이미지 다운로드"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") 왼쪽/오른쪽 외에 옷·머리 설명을 더하면 혼동이 줄어듭니다. 프롬프트는 비워도 됩니다. 길이는 원본 영상을 따릅니다."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (얼굴·머리 길이·체형 유지), 2번째부터 = 의상/소품/배경. IN→OUT 프레임을 넣으면 그 변화 방향으로 움직입니다."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","변환은 이 PC의 Ollama(로컬 LLM)에서 실행되며 외부로 보내지 않습니다. 생성 시작 시 LLM은 VRAM에서 내려갑니다."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (실측). 길이가 길수록 시간과 붕괴 위험이 커집니다(특히 15초 초과)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","생성 중에도 “➕ 대기열에 추가”로 다음 작업을 넣을 수 있고 순서대로 자동 실행됩니다(최대 대기 20개, 취소 가능). ComfyUI나 다른 tela가 바쁘면 끝날 때까지 기다립니다."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","최근 약 2분(2초마다 업데이트). 생성 중 GPU/VRAM이 치솟습니다."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Real-CUGAN(MIT, 애니메이션 특화)으로 영상/이미지를 업스케일합니다. 완료 작업 카드의 “⬆ 업스케일”도 같은 배율로 실행됩니다."]],"es":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","Fotogramas IN/OUT + imágenes de referencia + un prompt: tela (MiniMax H3) en este PC con Windows genera tu video."],["Your theme is saved in this browser.","Tu tema se guarda en este navegador."],["Your language is saved in this browser.","Tu idioma se guarda en este navegador."],["Mio (full background, animates while generating)","Mio (fondo completo, se anima al generar)"],["Simple cyber (no character)","Ciber simple (sin personaje)"],["Bright & simple","Claro y simple"],["Matte black","Negro mate"],["saved in this browser","guardado en este navegador"],["Cyber (no character)","Ciber (sin personaje)"],["⚙ SETTINGS / Theme","⚙ AJUSTES / Tema"],["🌐 LANGUAGE","🌐 IDIOMA"],["Checking status…","Comprobando estado…"],["Input","Entrada"],["Output & Queue","Salida y cola"],["Normal (IN/OUT frame + reference images)","Normal (fotograma IN/OUT + referencias)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 Bloqueo de identidad (fija rostro, pelo y cuerpo desde las referencias)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V trazo de movimiento (1.º = video origen, resto = personajes)"],["1st: source motion video","1.º: video de movimiento origen"],["2nd onward: character images (max 8)","Desde el 2.º: imágenes de personaje (máx. 8)"],["Keep the source video audio","Mantener el audio del video origen"],["In each character description, write who in the source video they replace (e.g. ","En cada descripción escribe a quién del video origen reemplaza (ej. "],["IN frame","Fotograma IN"],["OUT frame","Fotograma OUT"],["Reference images (max 8)","Imágenes de referencia (máx. 8)"],["Normal = IN→OUT change, references guide the look","Normal = cambio IN→OUT, referencias guían el aspecto"],["Identity lock = strongly fix face, hair & body from reference #1","Identidad = fija rostro, pelo y cuerpo de la referencia n.º 1"],["V2V = trace the source motion & camera onto other characters","V2V = traza el movimiento y la cámara a otros personajes"],["#1 = identity lock","N.º 1 = bloqueo de identidad"],["Simple idea (optional)","Idea simple (opcional)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","Ej.: Saluda sonriendo en un maid café y guiña al final. Cámara se acerca despacio."],["Conversion model (Ollama on this PC)","Modelo de conversión (Ollama en este PC)"],["Loading…","Cargando…"],["✨ Convert to prompt","✨ Convertir a prompt"],["Prompt (conversion result lands here; edit freely)","Prompt (el resultado aparece aquí; edítalo libremente)"],["Size","Tamaño"],["Duration (1–30 s)","Duración (1–30 s)"],["Seed","Semilla"],["▶ Generate","▶ Generar"],["➕ Add to queue","➕ Añadir a la cola"],["Convert & check","Convertir y revisar"],["Generate / queue","Generar / cola"],["Preview & download","Vista previa y descarga"],["Access key (for conversion & generation)","Clave de acceso (conversión y generación)"],["Enter the access key","Introduce la clave de acceso"],["Finished videos appear in the job cards below with","Los videos terminados aparecen en las tarjetas de abajo con"],["preview + download.","vista previa + descarga."],["Queue","Cola"],["Your jobs","Tus trabajos"],["Guide: ","Guía: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5,2 s ≈ 130 s"],["Generating","Generando"],["Converting prompt","Convirtiendo prompt"],["Idle — ready to generate","Libre: listo para generar"],["Status unavailable","Estado no disponible"],["Cannot reach the server","No se puede contactar el servidor"],["queue ","cola "],[" jobs"," trabajos"],["elapsed ","transcurrido "],["You can add jobs to the queue","Puedes añadir trabajos a la cola"],["Ollama is converting. You can still queue jobs.","Ollama está convirtiendo. Aún puedes encolar."],["Enter an idea first","Introduce primero una idea"],["Enter a prompt first","Introduce primero un prompt"],["Choose the source video first","Elige primero el video origen"],["Choose at least one character image","Elige al menos una imagen de personaje"],["No Ollama model found (auto-start will be tried on conversion)","No se encontró modelo Ollama (se intentará iniciar al convertir)"],["Could not list models (auto-start will be tried on conversion)","No se pudieron listar modelos (se intentará iniciar al convertir)"],["Converting… ","Convirtiendo… "],["first run takes longer to load the model","la primera vez tarda más en cargar el modelo"],["Conversion done (","Conversión lista ("],[" ). Check it, then press “▶ Generate”."," ). Revísala y pulsa «▶ Generar»."],["Conversion error: ","Error de conversión: "],["Cancel error: ","Error al cancelar: "],["Submit error: ","Error al enviar: "],["Queued. ","En cola. "],[" job(s) ahead (position "," trabajo(s) delante (posición "],["Generation started. You can queue more jobs while it runs.","Generación iniciada. Puedes encolar más mientras corre."],["Running","En ejecución"],["Waiting #","Esperando n.º "],["Cancelled","Cancelado"],["Cancel","Cancelar"],["Cancel this waiting job","Cancelar este trabajo en espera"],["Done","Listo"],["⬇ Download video","⬇ Descargar video"],["Log","Registro"],[" frames (24 fps)"," fotogramas (24 fps)"],[" character description (who they replace)"," descripción del personaje (a quién reemplaza)"],["e.g. the ","ej. the "],["this UI","esta UI"],["another tela","otro tela"],["Waiting to start","Esperando para empezar"],["Model loaded · generating","Modelo cargado · generando"],["Decoding","Decodificando"],["Loading model","Cargando modelo"],["Analyzing prompt","Analizando prompt"],["Waiting for external generation","Esperando generación externa"],["Waiting for external generation: ","Esperando generación externa: "],["External generation finished — starting now","Generación externa terminada: empezando"],["Identity-lock mode (Ref2VA, reference #1 = person)","Modo identidad (Ref2VA, referencia n.º 1 = persona)"],["Added identity-lock wording (face, hair length, body)","Texto de identidad añadido (rostro, largo de pelo, cuerpo)"],["Ollama model unloaded: ","Modelo Ollama descargado: "],["tela render started","tela render iniciado"],["Wrong access key","Clave de acceso incorrecta"],["Job not found","Trabajo no encontrado"],["Not finished yet","Aún no terminado"],["Not in the queue, so it cannot be cancelled","No está en la cola, no se puede cancelar"],["Broken JSON","JSON dañado"],["An idea is required","Se requiere una idea"],["Idea must be 4000 characters or less","La idea debe tener 4000 caracteres o menos"],["A prompt is required","Se requiere un prompt"],["V2V needs a source video first","V2V necesita primero un video origen"],["V2V needs at least one character image","V2V necesita al menos una imagen de personaje"],["Queue is full (max ","Cola llena (máx. "],["please wait a bit","espera un poco"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","No se puede conectar a Ollama. Inícialo en este PC y reintenta."],["Ollama returned an empty reply. Convert again.","Ollama devolvió una respuesta vacía. Convierte de nuevo."],[" is not on this PC. Available: "," no está en este PC. Disponible: "],["Model ","Modelo "],["tela exit code ","código de salida de tela "],[". Check the end of the log.",". Revisa el final del registro."],["Mode","Modo"],["Settings","Ajustes"],["💾 SAVE FOLDER","💾 CARPETA DE GUARDADO"],["Clear","Borrar"],["e.g. D:\\tela\\outputs (empty = job folder only)","ej. D:\\\\tela\\\\outputs (vacío = solo carpeta del trabajo)"],["Finished videos/images are also copied here (saved in this browser)","Los videos/imágenes terminados también se copian aquí (guardado en este navegador)"],["System","Sistema"],["Upscale","Ampliar"],["Video / image file","Archivo de video / imagen"],["Scale","Escala"],["Fit FHD (long edge 1920)","Ajustar FHD (lado largo 1920)"],["⬆ Upscale","⬆ Ampliar"],["Choose a video/image to upscale","Elige un video/imagen para ampliar"],["Upscale started","Ampliación iniciada"],["Preparing upscale","Preparando ampliación"],["Extracting frames","Extrayendo fotogramas"],["Upscaling","Ampliando"],["Re-encoding","Recodificando"],["Copied to save folder: ","Copiado a la carpeta de guardado: "],["Save-folder copy failed (job itself done): ","Falló la copia a la carpeta (el trabajo sí terminó): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN no está en este PC. Revisa D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","Trabajo origen terminado no encontrado"],["Upscale source must be a video or image file","El origen debe ser video o imagen"],["File must be 200 MB or less","El archivo debe ser de 200 MB o menos"],["Invalid save-folder path","Ruta de carpeta no válida"],["Save folder must be an absolute path like D:\\tela\\outputs","La carpeta debe ser una ruta absoluta como D:\\\\tela\\\\outputs"],["Save folder cannot contain ..","La carpeta no puede contener .."],["Idle — ready","Libre: listo"],["Converting","Convirtiendo"],["⬇ Download image","⬇ Descargar imagen"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") Añadir ropa/pelo además de izquierda/derecha reduce confusiones. El prompt puede quedar vacío. La duración sigue al video origen."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (rostro, largo de pelo y cuerpo se mantienen); desde la 2.ª = ropa / objetos / fondo. Con fotogramas IN→OUT, el movimiento va hacia ese cambio."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","La conversión corre en Ollama (LLM local) en este PC: nada sale fuera. El LLM se descarga de la VRAM al empezar la generación."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (medido). Duraciones más largas tardan más y arriesgan más rotura (sobre todo más de 15 s)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","Incluso generando, añade el siguiente trabajo con «➕ Añadir a la cola»: corren en orden automáticamente (máx. 20 en espera, cancelables). Si ComfyUI u otro tela está ocupado, tu trabajo espera."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","Últimos ~2 minutos (actualiza cada 2 s). GPU/VRAM se disparan al generar."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Amplía video/imágenes con Real-CUGAN (MIT, para anime). El botón «⬆ Ampliar» de una tarjeta terminada usa la misma escala."]],"fr":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","Images IN/OUT + images de référence + un prompt : tela (MiniMax H3) sur ce PC Windows génère votre vidéo."],["Your theme is saved in this browser.","Votre thème est enregistré dans ce navigateur."],["Your language is saved in this browser.","Votre langue est enregistrée dans ce navigateur."],["Mio (full background, animates while generating)","Mio (fond complet, animée pendant la génération)"],["Simple cyber (no character)","Cyber simple (sans personnage)"],["Bright & simple","Clair et simple"],["Matte black","Noir mat"],["saved in this browser","enregistré dans ce navigateur"],["Cyber (no character)","Cyber (sans personnage)"],["⚙ SETTINGS / Theme","⚙ RÉGLAGES / Thème"],["🌐 LANGUAGE","🌐 LANGUE"],["Checking status…","Vérification de l’état…"],["Input","Entrée"],["Output & Queue","Sortie et file"],["Normal (IN/OUT frame + reference images)","Normal (image IN/OUT + références)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 Verrouillage d’identité (fixe visage, cheveux et corps depuis les références)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V traçage de mouvement (1er = vidéo source, suite = personnages)"],["1st: source motion video","1er : vidéo de mouvement source"],["2nd onward: character images (max 8)","À partir du 2e : images de personnage (max 8)"],["Keep the source video audio","Conserver l’audio de la vidéo source"],["In each character description, write who in the source video they replace (e.g. ","Dans chaque description, écrivez qui dans la vidéo source il remplace (ex. "],["IN frame","Image IN"],["OUT frame","Image OUT"],["Reference images (max 8)","Images de référence (max 8)"],["Normal = IN→OUT change, references guide the look","Normal = changement IN→OUT, les références guident l’apparence"],["Identity lock = strongly fix face, hair & body from reference #1","Identité = fixe visage, cheveux et corps de la référence n°1"],["V2V = trace the source motion & camera onto other characters","V2V = trace le mouvement et la caméra sur d’autres personnages"],["#1 = identity lock","N°1 = verrouillage d’identité"],["Simple idea (optional)","Idée simple (optionnel)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","Ex. : Elle salue en souriant dans un maid café et cligne de l’œil à la fin. Caméra qui avance lentement."],["Conversion model (Ollama on this PC)","Modèle de conversion (Ollama sur ce PC)"],["Loading…","Chargement…"],["✨ Convert to prompt","✨ Convertir en prompt"],["Prompt (conversion result lands here; edit freely)","Prompt (le résultat arrive ici ; modifiez librement)"],["Size","Taille"],["Duration (1–30 s)","Durée (1–30 s)"],["Seed","Graine"],["▶ Generate","▶ Générer"],["➕ Add to queue","➕ Ajouter à la file"],["Idea","Idée"],["Convert & check","Convertir et vérifier"],["Generate / queue","Générer / file"],["Preview & download","Aperçu et téléchargement"],["Access key (for conversion & generation)","Clé d’accès (conversion et génération)"],["Enter the access key","Entrez la clé d’accès"],["Finished videos appear in the job cards below with","Les vidéos terminées apparaissent dans les cartes ci-dessous avec"],["preview + download.","aperçu + téléchargement."],["Queue","File"],["Your jobs","Vos tâches"],["Guide: ","Repère : "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5,2 s ≈ 130 s"],["Generating","Génération"],["Converting prompt","Conversion du prompt"],["Idle — ready to generate","Libre : prêt à générer"],["Status unavailable","État indisponible"],["Cannot reach the server","Impossible de joindre le serveur"],["queue ","file "],[" jobs"," tâches"],["elapsed ","écoulé "],["You can add jobs to the queue","Vous pouvez ajouter des tâches à la file"],["Ollama is converting. You can still queue jobs.","Ollama convertit. Vous pouvez encore mettre en file."],["Enter an idea first","Entrez d’abord une idée"],["Enter a prompt first","Entrez d’abord un prompt"],["Choose the source video first","Choisissez d’abord la vidéo source"],["Choose at least one character image","Choisissez au moins une image de personnage"],["No Ollama model found (auto-start will be tried on conversion)","Aucun modèle Ollama trouvé (démarrage auto tenté à la conversion)"],["Could not list models (auto-start will be tried on conversion)","Impossible de lister les modèles (démarrage auto tenté à la conversion)"],["Converting… ","Conversion… "],["first run takes longer to load the model","le premier lancement charge le modèle plus longtemps"],["Conversion done (","Conversion terminée ("],[" ). Check it, then press “▶ Generate”."," ). Vérifiez, puis appuyez sur « ▶ Générer »."],["Conversion error: ","Erreur de conversion : "],["Cancel error: ","Erreur d’annulation : "],["Submit error: ","Erreur d’envoi : "],["Queued. ","En file. "],[" job(s) ahead (position "," tâche(s) devant (position "],["Generation started. You can queue more jobs while it runs.","Génération démarrée. Vous pouvez en ajouter pendant l’exécution."],["Running","En cours"],["Waiting #","En attente n° "],["Cancelled","Annulé"],["Cancel","Annuler"],["Cancel this waiting job","Annuler cette tâche en attente"],["Done","Terminé"],["Error","Erreur"],["⬇ Download video","⬇ Télécharger la vidéo"],["Log","Journal"],[" frames (24 fps)"," images (24 ips)"],[" character description (who they replace)"," description du personnage (qui il remplace)"],["e.g. the ","ex. the "],["this UI","cette UI"],["another tela","un autre tela"],["Waiting to start","En attente de démarrage"],["Model loaded · generating","Modèle chargé · génération"],["Decoding","Décodage"],["Loading model","Chargement du modèle"],["Analyzing prompt","Analyse du prompt"],["Waiting for external generation","Attente de génération externe"],["Waiting for external generation: ","Attente de génération externe : "],["External generation finished — starting now","Génération externe terminée : démarrage"],["Identity-lock mode (Ref2VA, reference #1 = person)","Mode identité (Ref2VA, référence n°1 = personne)"],["Added identity-lock wording (face, hair length, body)","Texte d’identité ajouté (visage, longueur des cheveux, corps)"],["Ollama model unloaded: ","Modèle Ollama déchargé : "],["tela render started","tela render démarré"],["Wrong access key","Clé d’accès incorrecte"],["Job not found","Tâche introuvable"],["Not finished yet","Pas encore terminé"],["Not in the queue, so it cannot be cancelled","Pas dans la file, annulation impossible"],["Broken JSON","JSON endommagé"],["An idea is required","Une idée est requise"],["Idea must be 4000 characters or less","L’idée doit faire 4000 caractères maximum"],["A prompt is required","Un prompt est requis"],["V2V needs a source video first","V2V a d’abord besoin d’une vidéo source"],["V2V needs at least one character image","V2V a besoin d’au moins une image de personnage"],["Queue is full (max ","File pleine (max "],["please wait a bit","veuillez patienter"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Impossible de se connecter à Ollama. Démarrez Ollama sur ce PC et réessayez."],["Ollama returned an empty reply. Convert again.","Ollama a renvoyé une réponse vide. Reconvertissez."],[" is not on this PC. Available: "," n’est pas sur ce PC. Disponible : "],["Model ","Modèle "],["tela exit code ","code de sortie tela "],[". Check the end of the log.",". Vérifiez la fin du journal."],["Settings","Réglages"],["💾 SAVE FOLDER","💾 DOSSIER D’ENREGISTREMENT"],["Clear","Effacer"],["e.g. D:\\tela\\outputs (empty = job folder only)","ex. D:\\\\tela\\\\outputs (vide = dossier de tâche uniquement)"],["Finished videos/images are also copied here (saved in this browser)","Les vidéos/images terminées sont aussi copiées ici (enregistré dans ce navigateur)"],["System","Système"],["Video / image file","Fichier vidéo / image"],["Scale","Échelle"],["Fit FHD (long edge 1920)","Ajuster FHD (grand côté 1920)"],["Choose a video/image to upscale","Choisissez une vidéo/image à upscaler"],["Upscale started","Upscale démarré"],["Preparing upscale","Préparation de l’upscale"],["Extracting frames","Extraction des images"],["Upscaling","Upscale en cours"],["Re-encoding","Réencodage"],["Copied to save folder: ","Copié dans le dossier d’enregistrement : "],["Save-folder copy failed (job itself done): ","Échec de copie vers le dossier (la tâche est terminée) : "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN n’est pas sur ce PC. Vérifiez D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","Tâche source terminée introuvable"],["Upscale source must be a video or image file","La source doit être une vidéo ou une image"],["File must be 200 MB or less","Le fichier doit faire 200 Mo maximum"],["Invalid save-folder path","Chemin de dossier invalide"],["Save folder must be an absolute path like D:\\tela\\outputs","Le dossier doit être un chemin absolu comme D:\\\\tela\\\\outputs"],["Save folder cannot contain ..","Le dossier ne peut pas contenir .."],["Idle — ready","Libre : prêt"],["Converting","Conversion"],["⬇ Download image","⬇ Télécharger l’image"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") Ajouter vêtements/cheveux en plus de gauche/droite réduit les confusions. Le prompt peut rester vide. La durée suit la vidéo source."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (visage, longueur des cheveux et corps conservés) ; dès la 2e = tenue / accessoires / fond. Avec IN→OUT, le mouvement va vers ce changement."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","La conversion tourne sur Ollama (LLM local) sur ce PC — rien n’est envoyé dehors. Le LLM est déchargé de la VRAM au début de la génération."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (mesuré). Plus c’est long, plus ça prend du temps et risque de se dégrader (surtout plus de 15 s)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","Même pendant la génération, ajoutez la tâche suivante avec « ➕ Ajouter à la file » : exécution automatique dans l’ordre (max 20 en attente, annulables). Si ComfyUI ou un autre tela est occupé, votre tâche attend."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","Dernières ~2 minutes (mise à jour toutes les 2 s). GPU/VRAM grimpent pendant la génération."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Upscalez vidéo/images avec Real-CUGAN (MIT, optimisé anime). Le bouton « ⬆ Upscale » d’une carte terminée utilise la même échelle."]],"de":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT-Bild + Referenzbilder + ein Prompt — tela (MiniMax H3) auf diesem Windows-PC erzeugt dein Video."],["Your theme is saved in this browser.","Dein Theme wird in diesem Browser gespeichert."],["Your language is saved in this browser.","Deine Sprache wird in diesem Browser gespeichert."],["Mio (full background, animates while generating)","Mio (voller Hintergrund, animiert beim Generieren)"],["Simple cyber (no character)","Einfaches Cyber (ohne Figur)"],["Bright & simple","Hell und einfach"],["Pastel","Pastell"],["Matte black","Mattschwarz"],["saved in this browser","in diesem Browser gespeichert"],["Cyber (no character)","Cyber (ohne Figur)"],["⚙ SETTINGS / Theme","⚙ EINSTELLUNGEN / Theme"],["🌐 LANGUAGE","🌐 SPRACHE"],["Checking status…","Status wird geprüft…"],["Input","Eingabe"],["Output & Queue","Ausgabe und Warteschlange"],["Normal (IN/OUT frame + reference images)","Normal (IN/OUT-Bild + Referenzen)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 Identitätssperre (Gesicht, Haar und Körper aus Referenzen fest fixieren)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V-Bewegungstrace (1. = Quellvideo, Rest = Ersatzfiguren)"],["1st: source motion video","1.: Quell-Bewegungsvideo"],["2nd onward: character images (max 8)","Ab 2.: Figurenbilder (max. 8)"],["Keep the source video audio","Audio des Quellvideos behalten"],["In each character description, write who in the source video they replace (e.g. ","Schreibe in jede Figurenbeschreibung, wen im Quellvideo sie ersetzt (z. B. "],["IN frame","IN-Bild"],["OUT frame","OUT-Bild"],["Reference images (max 8)","Referenzbilder (max. 8)"],["Normal = IN→OUT change, references guide the look","Normal = Änderung IN→OUT, Referenzen leiten das Aussehen"],["Identity lock = strongly fix face, hair & body from reference #1","Identität = Gesicht, Haar und Körper von Referenz Nr. 1 fest fixieren"],["V2V = trace the source motion & camera onto other characters","V2V = Bewegung und Kamera auf andere Figuren übertragen"],["#1 = identity lock","Nr. 1 = Identitätssperre"],["Simple idea (optional)","Einfache Idee (optional)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","Z. B.: Sie winkt lächelnd in einem Maid-Café und zwinkert am Ende. Kamera fährt langsam näher."],["Conversion model (Ollama on this PC)","Konvertierungsmodell (Ollama auf diesem PC)"],["Loading…","Laden…"],["✨ Convert to prompt","✨ In Prompt umwandeln"],["Prompt (conversion result lands here; edit freely)","Prompt (Ergebnis landet hier; frei bearbeiten)"],["Size","Größe"],["Duration (1–30 s)","Dauer (1–30 s)"],["▶ Generate","▶ Generieren"],["➕ Add to queue","➕ Zur Warteschlange"],["Idea","Idee"],["Convert & check","Umwandeln und prüfen"],["Generate / queue","Generieren / Warteschlange"],["Preview & download","Vorschau und Download"],["Access key (for conversion & generation)","Zugriffsschlüssel (Umwandlung und Generierung)"],["Enter the access key","Zugriffsschlüssel eingeben"],["Finished videos appear in the job cards below with","Fertige Videos erscheinen in den Jobkarten unten mit"],["preview + download.","Vorschau + Download."],["Queue","Warteschlange"],["Your jobs","Deine Jobs"],["Guide: ","Richtwert: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5,2 s ≈ 130 s"],["Generating","Generieren"],["Converting prompt","Prompt wird umgewandelt"],["Idle — ready to generate","Frei — bereit zum Generieren"],["Status unavailable","Status nicht verfügbar"],["Cannot reach the server","Server nicht erreichbar"],["queue ","Warteschlange "],[" jobs"," Jobs"],["elapsed ","vergangen "],["You can add jobs to the queue","Du kannst Jobs zur Warteschlange hinzufügen"],["Ollama is converting. You can still queue jobs.","Ollama wandelt um. Einreihen ist weiterhin möglich."],["Enter an idea first","Zuerst eine Idee eingeben"],["Enter a prompt first","Zuerst einen Prompt eingeben"],["Choose the source video first","Zuerst das Quellvideo wählen"],["Choose at least one character image","Mindestens ein Figurenbild wählen"],["No Ollama model found (auto-start will be tried on conversion)","Kein Ollama-Modell gefunden (Auto-Start wird bei Umwandlung versucht)"],["Could not list models (auto-start will be tried on conversion)","Modelle konnten nicht aufgelistet werden (Auto-Start wird versucht)"],["Converting… ","Umwandeln… "],["first run takes longer to load the model","erster Lauf lädt das Modell länger"],["Conversion done (","Umwandlung fertig ("],[" ). Check it, then press “▶ Generate”."," ). Prüfen, dann „▶ Generieren“ drücken."],["Conversion error: ","Umwandlungsfehler: "],["Cancel error: ","Abbruchfehler: "],["Submit error: ","Sendefehler: "],["Queued. ","Eingereiht. "],[" job(s) ahead (position "," Job(s) davor (Position "],["Generation started. You can queue more jobs while it runs.","Generierung gestartet. Du kannst währenddessen mehr einreihen."],["Running","Läuft"],["Waiting #","Warten Nr. "],["Cancelled","Abgebrochen"],["Cancel","Abbrechen"],["Cancel this waiting job","Diesen wartenden Job abbrechen"],["Done","Fertig"],["Error","Fehler"],["⬇ Download video","⬇ Video herunterladen"],[" frames (24 fps)"," Bilder (24 fps)"],[" character description (who they replace)"," Figurenbeschreibung (wen sie ersetzt)"],["e.g. the ","z. B. the "],["this UI","diese UI"],["another tela","ein anderes tela"],["Waiting to start","Warten auf Start"],["Model loaded · generating","Modell geladen · Generieren"],["Decoding","Dekodieren"],["Loading model","Modell wird geladen"],["Analyzing prompt","Prompt wird analysiert"],["Waiting for external generation","Warten auf externe Generierung"],["Waiting for external generation: ","Warten auf externe Generierung: "],["External generation finished — starting now","Externe Generierung fertig — startet jetzt"],["Identity-lock mode (Ref2VA, reference #1 = person)","Identitätsmodus (Ref2VA, Referenz Nr. 1 = Person)"],["Added identity-lock wording (face, hair length, body)","Identitätstext ergänzt (Gesicht, Haarlänge, Körper)"],["Ollama model unloaded: ","Ollama-Modell entladen: "],["tela render started","tela render gestartet"],["Wrong access key","Falscher Zugriffsschlüssel"],["Job not found","Job nicht gefunden"],["Not finished yet","Noch nicht fertig"],["Not in the queue, so it cannot be cancelled","Nicht in der Warteschlange, kann nicht abgebrochen werden"],["Broken JSON","JSON beschädigt"],["An idea is required","Eine Idee ist erforderlich"],["Idea must be 4000 characters or less","Idee darf höchstens 4000 Zeichen haben"],["A prompt is required","Ein Prompt ist erforderlich"],["V2V needs a source video first","V2V braucht zuerst ein Quellvideo"],["V2V needs at least one character image","V2V braucht mindestens ein Figurenbild"],["Queue is full (max ","Warteschlange voll (max. "],["please wait a bit","bitte kurz warten"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Keine Verbindung zu Ollama. Ollama auf diesem PC starten und erneut versuchen."],["Ollama returned an empty reply. Convert again.","Ollama gab eine leere Antwort. Erneut umwandeln."],[" is not on this PC. Available: "," ist nicht auf diesem PC. Verfügbar: "],["Model ","Modell "],["tela exit code ","tela-Exitcode "],[". Check the end of the log.",". Ende des Logs prüfen."],["Mode","Modus"],["Settings","Einstellungen"],["💾 SAVE FOLDER","💾 SPEICHERORDNER"],["Clear","Leeren"],["e.g. D:\\tela\\outputs (empty = job folder only)","z. B. D:\\\\tela\\\\outputs (leer = nur Jobordner)"],["Finished videos/images are also copied here (saved in this browser)","Fertige Videos/Bilder werden auch hierher kopiert (in diesem Browser gespeichert)"],["Video / image file","Video- / Bilddatei"],["Scale","Skala"],["Fit FHD (long edge 1920)","FHD anpassen (lange Seite 1920)"],["Choose a video/image to upscale","Video/Bild zum Upscalen wählen"],["Upscale started","Upscale gestartet"],["Preparing upscale","Upscale wird vorbereitet"],["Extracting frames","Bilder werden extrahiert"],["Re-encoding","Neu kodieren"],["Copied to save folder: ","In Speicherordner kopiert: "],["Save-folder copy failed (job itself done): ","Kopie in Speicherordner fehlgeschlagen (Job selbst fertig): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN ist nicht auf diesem PC. D:\\\\tela\\\\tools\\\\realcugan prüfen"],["Source finished job not found","Fertiger Quelljob nicht gefunden"],["Upscale source must be a video or image file","Upscale-Quelle muss Video- oder Bilddatei sein"],["File must be 200 MB or less","Datei darf höchstens 200 MB sein"],["Invalid save-folder path","Ungültiger Speicherordnerpfad"],["Save folder must be an absolute path like D:\\tela\\outputs","Speicherordner muss ein absoluter Pfad wie D:\\\\tela\\\\outputs sein"],["Save folder cannot contain ..","Speicherordner darf kein .. enthalten"],["Idle — ready","Frei — bereit"],["Converting","Umwandeln"],["⬇ Download image","⬇ Bild herunterladen"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") Kleidung/Haar zusätzlich zu links/rechts verringert Verwechslungen. Der Prompt darf leer bleiben. Die Dauer folgt dem Quellvideo."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (Gesicht, Haarlänge und Körper bleiben); ab Nr. 2 = Outfit / Requisiten / Hintergrund. Mit IN→OUT bewegt es sich auf diese Änderung zu."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","Die Umwandlung läuft auf Ollama (lokales LLM) auf diesem PC — nichts wird nach außen gesendet. Das LLM wird bei Generierungsstart aus dem VRAM entladen."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (gemessen). Längere Dauern brauchen mehr Zeit und riskieren mehr Zerfall (besonders über 15 s)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","Auch während der Generierung den nächsten Job mit „➕ Zur Warteschlange“ hinzufügen — Jobs laufen automatisch der Reihe nach (max. 20 wartend, abbrechbar). Wenn ComfyUI oder ein anderes tela beschäftigt ist, wartet dein Job."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","Letzte ~2 Minuten (alle 2 s aktualisiert). GPU/VRAM steigen beim Generieren stark."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Video/Bilder mit Real-CUGAN (MIT, Anime-optimiert) upscalen. Die Schaltfläche „⬆ Upscale“ auf einer fertigen Jobkarte nutzt dieselbe Skala."]],"pt-BR":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","Quadros IN/OUT + imagens de referência + um prompt — o tela (MiniMax H3) neste PC Windows gera seu vídeo."],["Your theme is saved in this browser.","Seu tema é salvo neste navegador."],["Your language is saved in this browser.","Seu idioma é salvo neste navegador."],["Mio (full background, animates while generating)","Mio (fundo completo, anima ao gerar)"],["Simple cyber (no character)","Cyber simples (sem personagem)"],["Bright & simple","Claro e simples"],["Matte black","Preto fosco"],["saved in this browser","salvo neste navegador"],["Cyber (no character)","Cyber (sem personagem)"],["⚙ SETTINGS / Theme","⚙ CONFIGURAÇÕES / Tema"],["🌐 LANGUAGE","🌐 IDIOMA"],["Checking status…","Verificando status…"],["Input","Entrada"],["Output & Queue","Saída e fila"],["Normal (IN/OUT frame + reference images)","Normal (quadro IN/OUT + referências)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 Trava de identidade (fixa rosto, cabelo e corpo das referências)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V rastreio de movimento (1º = vídeo fonte, resto = personagens)"],["1st: source motion video","1º: vídeo de movimento fonte"],["2nd onward: character images (max 8)","Do 2º em diante: imagens de personagem (máx. 8)"],["Keep the source video audio","Manter o áudio do vídeo fonte"],["In each character description, write who in the source video they replace (e.g. ","Em cada descrição escreva quem no vídeo fonte ela substitui (ex. "],["IN frame","Quadro IN"],["OUT frame","Quadro OUT"],["Reference images (max 8)","Imagens de referência (máx. 8)"],["Normal = IN→OUT change, references guide the look","Normal = mudança IN→OUT, referências guiam o visual"],["Identity lock = strongly fix face, hair & body from reference #1","Identidade = fixa rosto, cabelo e corpo da referência nº 1"],["V2V = trace the source motion & camera onto other characters","V2V = rastreia movimento e câmera para outros personagens"],["#1 = identity lock","Nº 1 = trava de identidade"],["Simple idea (optional)","Ideia simples (opcional)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","Ex.: Ela acena sorrindo num maid café e pisca no fim. Câmera aproxima devagar."],["Conversion model (Ollama on this PC)","Modelo de conversão (Ollama neste PC)"],["Loading…","Carregando…"],["✨ Convert to prompt","✨ Converter em prompt"],["Prompt (conversion result lands here; edit freely)","Prompt (o resultado vem aqui; edite livremente)"],["Size","Tamanho"],["Duration (1–30 s)","Duração (1–30 s)"],["▶ Generate","▶ Gerar"],["➕ Add to queue","➕ Adicionar à fila"],["Idea","Ideia"],["Convert & check","Converter e conferir"],["Generate / queue","Gerar / fila"],["Preview & download","Prévia e download"],["Access key (for conversion & generation)","Chave de acesso (conversão e geração)"],["Enter the access key","Digite a chave de acesso"],["Finished videos appear in the job cards below with","Vídeos prontos aparecem nos cartões abaixo com"],["preview + download.","prévia + download."],["Queue","Fila"],["Your jobs","Seus trabalhos"],["Guide: ","Referência: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5,2 s ≈ 130 s"],["Generating","Gerando"],["Converting prompt","Convertendo prompt"],["Idle — ready to generate","Livre — pronto para gerar"],["Status unavailable","Status indisponível"],["Cannot reach the server","Não foi possível alcançar o servidor"],["queue ","fila "],[" jobs"," trabalhos"],["elapsed ","decorrido "],["You can add jobs to the queue","Você pode adicionar trabalhos à fila"],["Ollama is converting. You can still queue jobs.","Ollama está convertendo. Ainda dá para enfileirar."],["Enter an idea first","Digite primeiro uma ideia"],["Enter a prompt first","Digite primeiro um prompt"],["Choose the source video first","Escolha primeiro o vídeo fonte"],["Choose at least one character image","Escolha pelo menos uma imagem de personagem"],["No Ollama model found (auto-start will be tried on conversion)","Nenhum modelo Ollama encontrado (início automático será tentado)"],["Could not list models (auto-start will be tried on conversion)","Não foi possível listar modelos (início automático será tentado)"],["Converting… ","Convertendo… "],["first run takes longer to load the model","a primeira vez demora mais para carregar o modelo"],["Conversion done (","Conversão pronta ("],[" ). Check it, then press “▶ Generate”."," ). Confira e aperte “▶ Gerar”."],["Conversion error: ","Erro de conversão: "],["Cancel error: ","Erro ao cancelar: "],["Submit error: ","Erro ao enviar: "],["Queued. ","Na fila. "],[" job(s) ahead (position "," trabalho(s) na frente (posição "],["Generation started. You can queue more jobs while it runs.","Geração iniciada. Você pode enfileirar mais enquanto roda."],["Running","Executando"],["Waiting #","Aguardando nº "],["Cancelled","Cancelado"],["Cancel","Cancelar"],["Cancel this waiting job","Cancelar este trabalho em espera"],["Done","Pronto"],["Error","Erro"],["⬇ Download video","⬇ Baixar vídeo"],[" frames (24 fps)"," quadros (24 fps)"],[" character description (who they replace)"," descrição do personagem (quem substitui)"],["e.g. the ","ex. the "],["this UI","esta UI"],["another tela","outro tela"],["Waiting to start","Aguardando início"],["Model loaded · generating","Modelo carregado · gerando"],["Decoding","Decodificando"],["Loading model","Carregando modelo"],["Analyzing prompt","Analisando prompt"],["Waiting for external generation","Aguardando geração externa"],["Waiting for external generation: ","Aguardando geração externa: "],["External generation finished — starting now","Geração externa terminou — começando"],["Identity-lock mode (Ref2VA, reference #1 = person)","Modo identidade (Ref2VA, referência nº 1 = pessoa)"],["Added identity-lock wording (face, hair length, body)","Texto de identidade adicionado (rosto, comprimento do cabelo, corpo)"],["Ollama model unloaded: ","Modelo Ollama descarregado: "],["tela render started","tela render iniciado"],["Wrong access key","Chave de acesso incorreta"],["Job not found","Trabalho não encontrado"],["Not finished yet","Ainda não terminou"],["Not in the queue, so it cannot be cancelled","Não está na fila, não pode cancelar"],["Broken JSON","JSON danificado"],["An idea is required","Uma ideia é necessária"],["Idea must be 4000 characters or less","A ideia deve ter até 4000 caracteres"],["A prompt is required","Um prompt é necessário"],["V2V needs a source video first","V2V precisa primeiro de um vídeo fonte"],["V2V needs at least one character image","V2V precisa de pelo menos uma imagem de personagem"],["Queue is full (max ","Fila cheia (máx. "],["please wait a bit","aguarde um pouco"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Não foi possível conectar ao Ollama. Inicie o Ollama neste PC e tente de novo."],["Ollama returned an empty reply. Convert again.","Ollama retornou resposta vazia. Converta de novo."],[" is not on this PC. Available: "," não está neste PC. Disponível: "],["Model ","Modelo "],["tela exit code ","código de saída do tela "],[". Check the end of the log.",". Verifique o fim do log."],["Mode","Modo"],["Settings","Configurações"],["💾 SAVE FOLDER","💾 PASTA DE SALVAMENTO"],["Clear","Limpar"],["e.g. D:\\tela\\outputs (empty = job folder only)","ex. D:\\\\tela\\\\outputs (vazio = só pasta do trabalho)"],["Finished videos/images are also copied here (saved in this browser)","Vídeos/imagens prontos também são copiados para cá (salvo neste navegador)"],["System","Sistema"],["Video / image file","Arquivo de vídeo / imagem"],["Scale","Escala"],["Fit FHD (long edge 1920)","Ajustar FHD (lado maior 1920)"],["Choose a video/image to upscale","Escolha um vídeo/imagem para upscale"],["Upscale started","Upscale iniciado"],["Preparing upscale","Preparando upscale"],["Extracting frames","Extraindo quadros"],["Upscaling","Fazendo upscale"],["Re-encoding","Recodificando"],["Copied to save folder: ","Copiado para a pasta de salvamento: "],["Save-folder copy failed (job itself done): ","Falha ao copiar para a pasta (o trabalho terminou): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN não está neste PC. Verifique D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","Trabalho fonte pronto não encontrado"],["Upscale source must be a video or image file","A fonte do upscale deve ser vídeo ou imagem"],["File must be 200 MB or less","O arquivo deve ter até 200 MB"],["Invalid save-folder path","Caminho da pasta inválido"],["Save folder must be an absolute path like D:\\tela\\outputs","A pasta deve ser caminho absoluto como D:\\\\tela\\\\outputs"],["Save folder cannot contain ..","A pasta não pode conter .."],["Idle — ready","Livre — pronto"],["Converting","Convertendo"],["⬇ Download image","⬇ Baixar imagem"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") Adicionar roupa/cabelo além de esquerda/direita reduz confusões. O prompt pode ficar vazio. A duração segue o vídeo fonte."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (rosto, comprimento do cabelo e corpo mantidos); da 2ª em diante = roupa / objetos / fundo. Com quadros IN→OUT, o movimento vai para essa mudança."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","A conversão roda no Ollama (LLM local) neste PC — nada é enviado para fora. O LLM é descarregado da VRAM quando a geração começa."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (medido). Durações maiores levam mais tempo e arriscam mais quebra (especialmente acima de 15 s)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","Mesmo gerando, adicione o próximo trabalho com “➕ Adicionar à fila” — eles rodam automaticamente em ordem (máx. 20 aguardando, canceláveis). Se o ComfyUI ou outro tela estiver ocupado, seu trabalho espera."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","Últimos ~2 minutos (atualiza a cada 2 s). GPU/VRAM disparam ao gerar."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Faça upscale de vídeo/imagens com Real-CUGAN (MIT, ajustado para anime). O botão “⬆ Upscale” num cartão pronto usa a mesma escala."]],"ru":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT кадр + референсные изображения + промпт — tela (MiniMax H3) на этом Windows-ПК создаёт ваше видео."],["Your theme is saved in this browser.","Тема сохранена в этом браузере."],["Your language is saved in this browser.","Язык сохранён в этом браузере."],["Mio (full background, animates while generating)","Mio (полный фон, анимация при генерации)"],["Simple cyber (no character)","Простой кибер (без персонажа)"],["Bright & simple","Светлый и простой"],["Pastel","Пастель"],["Matte black","Матовый чёрный"],["saved in this browser","сохранено в этом браузере"],["Cyber (no character)","Кибер (без персонажа)"],["Noir","Нуар"],["⚙ SETTINGS / Theme","⚙ НАСТРОЙКИ / Тема"],["🌐 LANGUAGE","🌐 ЯЗЫК"],["Checking status…","Проверка статуса…"],["Input","Вход"],["Prompt","Промпт"],["Output & Queue","Вывод и очередь"],["Normal (IN/OUT frame + reference images)","Обычный (IN/OUT кадр + референсы)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 Фиксация личности (жёстко фиксирует лицо, волосы и тело по референсам)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V трейс движения (1-й = исходное видео, остальные = персонажи)"],["1st: source motion video","1-й: исходное видео движения"],["2nd onward: character images (max 8)","Со 2-го: изображения персонажей (макс. 8)"],["Keep the source video audio","Сохранить аудио исходного видео"],["In each character description, write who in the source video they replace (e.g. ","В каждом описании напишите, кого в исходном видео он заменяет (напр. "],["IN frame","IN кадр"],["OUT frame","OUT кадр"],["Reference images (max 8)","Референсные изображения (макс. 8)"],["Normal = IN→OUT change, references guide the look","Обычный = изменение IN→OUT, референсы задают вид"],["Identity lock = strongly fix face, hair & body from reference #1","Личность = жёстко фиксирует лицо, волосы и тело референса №1"],["V2V = trace the source motion & camera onto other characters","V2V = переносит движение и камеру на других персонажей"],["#1 = identity lock","№1 = фиксация личности"],["Simple idea (optional)","Простая идея (необязательно)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","Напр.: Она улыбаясь машет в мейд-кафе и подмигивает в конце. Камера медленно приближается."],["Conversion model (Ollama on this PC)","Модель конвертации (Ollama на этом ПК)"],["Loading…","Загрузка…"],["✨ Convert to prompt","✨ Преобразовать в промпт"],["Prompt (conversion result lands here; edit freely)","Промпт (результат появится здесь; редактируйте свободно)"],["Size","Размер"],["Duration (1–30 s)","Длительность (1–30 с)"],["Seed","Сид"],["▶ Generate","▶ Сгенерировать"],["➕ Add to queue","➕ В очередь"],["Idea","Идея"],["Convert & check","Преобразовать и проверить"],["Generate / queue","Генерация / очередь"],["Preview & download","Предпросмотр и скачивание"],["Access key (for conversion & generation)","Ключ доступа (конвертация и генерация)"],["Enter the access key","Введите ключ доступа"],["Finished videos appear in the job cards below with","Готовые видео появятся в карточках ниже с"],["preview + download.","предпросмотром + скачиванием."],["Queue","Очередь"],["Your jobs","Ваши задачи"],["Guide: ","Ориентир: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5,2 с ≈ 130 с"],["Generating","Генерация"],["Converting prompt","Конвертация промпта"],["Idle — ready to generate","Свободно — готово к генерации"],["Status unavailable","Статус недоступен"],["Cannot reach the server","Сервер недоступен"],["queue ","очередь "],[" jobs"," задач"],["elapsed ","прошло "],[" s"," с"],["You can add jobs to the queue","Можно добавлять задачи в очередь"],["Ollama is converting. You can still queue jobs.","Ollama конвертирует. В очередь ставить можно."],["Enter an idea first","Сначала введите идею"],["Enter a prompt first","Сначала введите промпт"],["Choose the source video first","Сначала выберите исходное видео"],["Choose at least one character image","Выберите хотя бы одно изображение персонажа"],["No Ollama model found (auto-start will be tried on conversion)","Модель Ollama не найдена (при конвертации попробуем автозапуск)"],["Could not list models (auto-start will be tried on conversion)","Не удалось получить список моделей (попробуем автозапуск)"],["Converting… ","Конвертация… "],["first run takes longer to load the model","первый запуск дольше грузит модель"],["Conversion done (","Конвертация готова ("],[" ). Check it, then press “▶ Generate”."," ). Проверьте и нажмите «▶ Сгенерировать»."],["Conversion error: ","Ошибка конвертации: "],["Cancel error: ","Ошибка отмены: "],["Submit error: ","Ошибка отправки: "],["Queued. ","В очереди. "],[" job(s) ahead (position "," задач впереди (позиция "],["Generation started. You can queue more jobs while it runs.","Генерация началась. Можно добавлять ещё во время работы."],["Running","Выполняется"],["Waiting #","Ожидание №"],["Cancelled","Отменено"],["Cancel","Отменить"],["Cancel this waiting job","Отменить эту ожидающую задачу"],["Done","Готово"],["Error","Ошибка"],["⬇ Download video","⬇ Скачать видео"],["Log","Лог"],[" frames (24 fps)"," кадров (24 fps)"],[" character description (who they replace)"," описание персонажа (кого заменяет)"],["e.g. the ","напр. the "],["this UI","этот UI"],["another tela","другой tela"],["Waiting to start","Ожидание старта"],["Model loaded · generating","Модель загружена · генерация"],["Decoding","Декодирование"],["Loading model","Загрузка модели"],["Analyzing prompt","Анализ промпта"],["Waiting for external generation","Ожидание внешней генерации"],["Waiting for external generation: ","Ожидание внешней генерации: "],["External generation finished — starting now","Внешняя генерация завершена — начинаем"],["Identity-lock mode (Ref2VA, reference #1 = person)","Режим личности (Ref2VA, референс №1 = человек)"],["Added identity-lock wording (face, hair length, body)","Добавлен текст фиксации личности (лицо, длина волос, тело)"],["Ollama model unloaded: ","Модель Ollama выгружена: "],["tela render started","tela render запущен"],["Wrong access key","Неверный ключ доступа"],["Job not found","Задача не найдена"],["Not finished yet","Ещё не готово"],["Not in the queue, so it cannot be cancelled","Не в очереди, отменить нельзя"],["Broken JSON","JSON повреждён"],["An idea is required","Нужна идея"],["Idea must be 4000 characters or less","Идея должна быть не длиннее 4000 символов"],["A prompt is required","Нужен промпт"],["V2V needs a source video first","V2V сначала нужно исходное видео"],["V2V needs at least one character image","V2V нужно хотя бы одно изображение персонажа"],["Queue is full (max ","Очередь полна (макс. "],["please wait a bit","подождите немного"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Не удаётся подключиться к Ollama. Запустите Ollama на этом ПК и повторите."],["Ollama returned an empty reply. Convert again.","Ollama вернул пустой ответ. Конвертируйте снова."],[" is not on this PC. Available: "," нет на этом ПК. Доступно: "],["Model ","Модель "],["tela exit code ","код выхода tela "],[". Check the end of the log.",". Проверьте конец лога."],["Mode","Режим"],["Settings","Настройки"],["💾 SAVE FOLDER","💾 ПАПКА СОХРАНЕНИЯ"],["Clear","Очистить"],["e.g. D:\\tela\\outputs (empty = job folder only)","напр. D:\\\\tela\\\\outputs (пусто = только папка задачи)"],["Finished videos/images are also copied here (saved in this browser)","Готовые видео/изображения также копируются сюда (сохранено в этом браузере)"],["System","Система"],["Upscale","Апскейл"],["Video / image file","Видео / файл изображения"],["Scale","Масштаб"],["Fit FHD (long edge 1920)","Подогнать FHD (длинная сторона 1920)"],["⬆ Upscale","⬆ Апскейл"],["Choose a video/image to upscale","Выберите видео/изображение для апскейла"],["Upscale started","Апскейл начался"],["Preparing upscale","Подготовка апскейла"],["Extracting frames","Извлечение кадров"],["Upscaling","Апскейл"],["Re-encoding","Перекодирование"],["Copied to save folder: ","Скопировано в папку сохранения: "],["Save-folder copy failed (job itself done): ","Копирование в папку не удалось (сама задача готова): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN нет на этом ПК. Проверьте D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","Готовая исходная задача не найдена"],["Upscale source must be a video or image file","Источник апскейла должен быть видео или изображением"],["File must be 200 MB or less","Файл должен быть не больше 200 МБ"],["Invalid save-folder path","Недопустимый путь папки сохранения"],["Save folder must be an absolute path like D:\\tela\\outputs","Папка должна быть абсолютным путём вроде D:\\\\tela\\\\outputs"],["Save folder cannot contain ..","Папка не может содержать .."],["Idle — ready","Свободно — готово"],["Converting","Конвертация"],["⬇ Download image","⬇ Скачать изображение"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") Добавление одежды/волос помимо слева/справа уменьшает путаницу. Промпт можно оставить пустым. Длительность следует исходному видео."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (лицо, длина волос и тело сохраняются); со 2-го = наряд / реквизит / фон. С кадрами IN→OUT движение идёт к этому изменению."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","Конвертация работает на Ollama (локальная LLM) на этом ПК — ничего не отправляется наружу. LLM выгружается из VRAM при старте генерации."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (измерено). Большая длительность занимает больше времени и рискованнее по развалу (особенно свыше 15 с)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","Даже во время генерации добавляйте следующую задачу через «➕ В очередь» — задачи идут автоматически по порядку (макс. 20 в ожидании, можно отменять). Если ComfyUI или другой tela занят, ваша задача подождёт."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","Последние ~2 минуты (обновление каждые 2 с). GPU/VRAM резко растут при генерации."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Апскейл видео/изображений через Real-CUGAN (MIT, для аниме). Кнопка «⬆ Апскейл» на готовой карточке использует тот же масштаб."]],"ar":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","إطار IN/OUT + صور مرجعية + موجّه — tela (MiniMax H3) على كمبيوتر Windows هذا يولّد الفيديو."],["Your theme is saved in this browser.","تم حفظ السمة في هذا المتصفح."],["Your language is saved in this browser.","تم حفظ اللغة في هذا المتصفح."],["Mio (full background, animates while generating)","Mio (خلفية كاملة، تتحرك أثناء التوليد)"],["Simple cyber (no character)","سايبر بسيط (بدون شخصية)"],["Bright & simple","فاتح وبسيط"],["Pastel","باستيل"],["Matte black","أسود مطفي"],["saved in this browser","محفوظ في هذا المتصفح"],["Cyber (no character)","سايبر (بدون شخصية)"],["Noir","أسود"],["⚙ SETTINGS / Theme","⚙ الإعدادات / السمة"],["🌐 LANGUAGE","🌐 اللغة"],["Checking status…","جارٍ فحص الحالة…"],["Input","الإدخال"],["Prompt","الموجّه"],["Output & Queue","الإخراج وقائمة الانتظار"],["Normal (IN/OUT frame + reference images)","عادي (إطار IN/OUT + مراجع)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 قفل الهوية (يثبّت الوجه والشعر والجسم من المراجع بقوة)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V تتبع الحركة (الأول = فيديو المصدر، الباقي = شخصيات بديلة)"],["1st: source motion video","الأول: فيديو حركة المصدر"],["2nd onward: character images (max 8)","من الثاني: صور الشخصيات (حتى 8)"],["Keep the source video audio","الاحتفاظ بصوت فيديو المصدر"],["In each character description, write who in the source video they replace (e.g. ","في كل وصف شخصية اكتب من يستبدله في فيديو المصدر (مثال "],["IN frame","إطار IN"],["OUT frame","إطار OUT"],["Reference images (max 8)","صور مرجعية (حتى 8)"],["Normal = IN→OUT change, references guide the look","عادي = تغير IN→OUT، المراجع توجه المظهر"],["Identity lock = strongly fix face, hair & body from reference #1","الهوية = يثبّت وجه وشعر وجسم المرجع رقم 1 بقوة"],["V2V = trace the source motion & camera onto other characters","V2V = يتتبع الحركة والكاميرا إلى شخصيات أخرى"],["#1 = identity lock","رقم 1 = قفل الهوية"],["Simple idea (optional)","فكرة بسيطة (اختياري)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","مثال: تلوّح مبتسمة في مقهى خادمات وتغمز في النهاية. الكاميرا تقترب ببطء."],["Conversion model (Ollama on this PC)","نموذج التحويل (Ollama على هذا الكمبيوتر)"],["Loading…","جارٍ التحميل…"],["✨ Convert to prompt","✨ تحويل إلى موجّه"],["Prompt (conversion result lands here; edit freely)","الموجّه (تظهر نتيجة التحويل هنا؛ حرّر بحرية)"],["Size","الحجم"],["Duration (1–30 s)","المدة (1–30 ث)"],["Seed","البذرة"],["▶ Generate","▶ توليد"],["➕ Add to queue","➕ إضافة إلى الانتظار"],["Idea","الفكرة"],["Convert & check","تحويل وفحص"],["Generate / queue","توليد / انتظار"],["Preview & download","معاينة وتنزيل"],["Access key (for conversion & generation)","مفتاح الوصول (للتحويل والتوليد)"],["Enter the access key","أدخل مفتاح الوصول"],["Finished videos appear in the job cards below with","تظهر الفيديوهات المنتهية في بطاقات المهام أدناه مع"],["preview + download.","معاينة + تنزيل."],["Queue","الانتظار"],["Your jobs","مهامك"],["Guide: ","دليل: "],["1024×576, ~5.2 s ≈ 130 s","1024×576، ~5.2 ث ≈ 130 ث"],["Generating","جارٍ التوليد"],["Converting prompt","جارٍ تحويل الموجّه"],["Idle — ready to generate","خامل — جاهز للتوليد"],["Status unavailable","الحالة غير متاحة"],["Cannot reach the server","تعذر الوصول إلى الخادم"],["queue ","انتظار "],[" jobs"," مهام"],["elapsed ","منقضي "],[" s"," ث"],["You can add jobs to the queue","يمكنك إضافة مهام إلى الانتظار"],["Ollama is converting. You can still queue jobs.","Ollama يحوّل الآن. يمكنك الإضافة إلى الانتظار."],["Enter an idea first","أدخل فكرة أولاً"],["Enter a prompt first","أدخل موجّهًا أولاً"],["Choose the source video first","اختر فيديو المصدر أولاً"],["Choose at least one character image","اختر صورة شخصية واحدة على الأقل"],["No Ollama model found (auto-start will be tried on conversion)","لم يتم العثور على نموذج Ollama (سيُحاول البدء التلقائي عند التحويل)"],["Could not list models (auto-start will be tried on conversion)","تعذر سرد النماذج (سيُحاول البدء التلقائي)"],["Converting… ","جارٍ التحويل… "],["first run takes longer to load the model","التشغيل الأول يستغرق تحميل النموذج وقتًا أطول"],["Conversion done (","اكتمل التحويل ("],[" ). Check it, then press “▶ Generate”."," ). افحص ثم اضغط «▶ توليد»."],["Conversion error: ","خطأ تحويل: "],["Cancel error: ","خطأ إلغاء: "],["Submit error: ","خطأ إرسال: "],["Queued. ","في الانتظار. "],[" job(s) ahead (position "," مهمة أمامك (الموضع "],["Generation started. You can queue more jobs while it runs.","بدأ التوليد. يمكنك إضافة المزيد أثناء التشغيل."],["Running","قيد التشغيل"],["Waiting #","انتظار رقم "],["Cancelled","تم الإلغاء"],["Cancel","إلغاء"],["Cancel this waiting job","إلغاء مهمة الانتظار هذه"],["Done","تم"],["Error","خطأ"],["⬇ Download video","⬇ تنزيل الفيديو"],["Log","السجل"],[" frames (24 fps)"," إطار (24 إطار/ث)"],[" character description (who they replace)"," وصف الشخصية (من يستبدله)"],["e.g. the ","مثال the "],["this UI","هذه الواجهة"],["another tela","tela آخر"],["Waiting to start","انتظار البدء"],["Model loaded · generating","تم تحميل النموذج · جارٍ التوليد"],["Decoding","فك الترميز"],["Loading model","تحميل النموذج"],["Analyzing prompt","تحليل الموجّه"],["Waiting for external generation","انتظار توليد خارجي"],["Waiting for external generation: ","انتظار توليد خارجي: "],["External generation finished — starting now","انتهى التوليد الخارجي — البدء الآن"],["Identity-lock mode (Ref2VA, reference #1 = person)","وضع الهوية (Ref2VA، المرجع رقم 1 = الشخص)"],["Added identity-lock wording (face, hair length, body)","أُضيف نص قفل الهوية (الوجه، طول الشعر، الجسم)"],["Ollama model unloaded: ","تم تفريغ نموذج Ollama: "],["tela render started","بدأ tela render"],["Wrong access key","مفتاح وصول خاطئ"],["Job not found","المهمة غير موجودة"],["Not finished yet","لم ينتهِ بعد"],["Not in the queue, so it cannot be cancelled","ليس في الانتظار، لا يمكن الإلغاء"],["Broken JSON","JSON تالف"],["An idea is required","الفكرة مطلوبة"],["Idea must be 4000 characters or less","يجب أن تكون الفكرة 4000 حرف أو أقل"],["A prompt is required","الموجّه مطلوب"],["V2V needs a source video first","V2V يحتاج فيديو مصدر أولاً"],["V2V needs at least one character image","V2V يحتاج صورة شخصية واحدة على الأقل"],["Queue is full (max ","الانتظار ممتلئ (حد أقصى "],["please wait a bit","انتظر قليلاً"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","تعذر الاتصال بـ Ollama. شغّل Ollama على هذا الكمبيوتر وحاول مجددًا."],["Ollama returned an empty reply. Convert again.","أعاد Ollama ردًا فارغًا. حوّل مجددًا."],[" is not on this PC. Available: "," غير موجود على هذا الكمبيوتر. المتاح: "],["Model ","النموذج "],["tela exit code ","رمز خروج tela "],[". Check the end of the log.",". افحص نهاية السجل."],["Mode","الوضع"],["Settings","الإعدادات"],["💾 SAVE FOLDER","💾 مجلد الحفظ"],["Clear","مسح"],["e.g. D:\\tela\\outputs (empty = job folder only)","مثال D:\\\\tela\\\\outputs (فارغ = مجلد المهمة فقط)"],["Finished videos/images are also copied here (saved in this browser)","تُنسخ الفيديوهات/الصور المنتهية إلى هنا أيضًا (محفوظ في هذا المتصفح)"],["System","النظام"],["Upscale","تكبير"],["Video / image file","ملف فيديو / صورة"],["Scale","المقياس"],["Fit FHD (long edge 1920)","ملاءمة FHD (الحافة الطويلة 1920)"],["⬆ Upscale","⬆ تكبير"],["Choose a video/image to upscale","اختر فيديو/صورة للتكبير"],["Upscale started","بدأ التكبير"],["Preparing upscale","تحضير التكبير"],["Extracting frames","استخراج الإطارات"],["Upscaling","جارٍ التكبير"],["Re-encoding","إعادة الترميز"],["Copied to save folder: ","نُسخ إلى مجلد الحفظ: "],["Save-folder copy failed (job itself done): ","فشل النسخ إلى مجلد الحفظ (المهمة نفسها تمت): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN غير موجود على هذا الكمبيوتر. افحص D:\\\\tela\\\\tools\\\\realcugan"],["Source finished job not found","لم يتم العثور على مهمة مصدر منتهية"],["Upscale source must be a video or image file","يجب أن يكون مصدر التكبير فيديو أو صورة"],["File must be 200 MB or less","يجب أن يكون الملف 200 MB أو أقل"],["Invalid save-folder path","مسار مجلد الحفظ غير صالح"],["Save folder must be an absolute path like D:\\tela\\outputs","يجب أن يكون مجلد الحفظ مسارًا مطلقًا مثل D:\\\\tela\\\\outputs"],["Save folder cannot contain ..","لا يمكن أن يحتوي مجلد الحفظ على .."],["Idle — ready","خامل — جاهز"],["Converting","جارٍ التحويل"],["⬇ Download image","⬇ تنزيل الصورة"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") إضافة تفاصيل الملابس/الشعر بجانب اليسار/اليمين تقلل الخلط. يمكن ترك الموجّه فارغًا. المدة تتبع فيديو المصدر."],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (يُحتفظ بالوجه وطول الشعر والجسم)؛ من الثاني = الملابس / الأدوات / الخلفية. مع إطاري IN→OUT تتجه الحركة نحو ذلك التغير."],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","يعمل التحويل على Ollama (نموذج لغوي محلي) على هذا الكمبيوتر — لا يُرسل شيء للخارج. يُفرّغ النموذج من VRAM عند بدء التوليد."],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (مقاس). المدد الأطول تستغرق وقتًا أكثر وتخاطر بانهيار أكبر (خاصة فوق 15 ث)."],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","حتى أثناء التوليد، أضف المهمة التالية بـ«➕ إضافة إلى الانتظار» — تعمل المهام تلقائيًا بالترتيب (حتى 20 انتظارًا، قابلة للإلغاء). إذا كان ComfyUI أو tela آخر مشغولاً، تنتظر مهمتك."],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","آخر ~دقيقتين (تحديث كل ثانيتين). يقفز GPU/VRAM أثناء التوليد."],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","كبّر الفيديو/الصور بـ Real-CUGAN (MIT، مهيأ للأنمي). زر «⬆ تكبير» على بطاقة منتهية يستخدم نفس المقياس."]],"hi":[["IN/OUT frames + reference images + a prompt — tela (MiniMax H3) on this Windows PC generates your video.","IN/OUT फ्रेम + संदर्भ छवियाँ + प्रॉम्प्ट — इस Windows PC पर tela (MiniMax H3) आपका वीडियो बनाता है।"],["Your theme is saved in this browser.","आपकी थीम इस ब्राउज़र में सहेजी गई है।"],["Your language is saved in this browser.","आपकी भाषा इस ब्राउज़र में सहेजी गई है।"],["Mio (full background, animates while generating)","Mio (पूरी पृष्ठभूमि, जनरेट करते समय एनिमेट)"],["Simple cyber (no character)","सरल साइबर (कोई कैरेक्टर नहीं)"],["Bright & simple","हल्का और सरल"],["Pastel","पेस्टल"],["Matte black","मैट काला"],["saved in this browser","इस ब्राउज़र में सहेजा गया"],["Cyber (no character)","साइबर (कोई कैरेक्टर नहीं)"],["Noir","नोयर"],["⚙ SETTINGS / Theme","⚙ सेटिंग्स / थीम"],["🌐 LANGUAGE","🌐 भाषा"],["Checking status…","स्थिति जाँच रहे हैं…"],["Input","इनपुट"],["Prompt","प्रॉम्प्ट"],["Output & Queue","आउटपुट और कतार"],["Normal (IN/OUT frame + reference images)","सामान्य (IN/OUT फ्रेम + संदर्भ)"],["🧑 Identity lock (strongly fix face, hair & body from references)","🧑 पहचान लॉक (संदर्भों से चेहरा, बाल और शरीर मजबूती से स्थिर करें)"],["🎬 V2V motion trace (1st = source video, rest = replacement characters)","🎬 V2V मोशन ट्रेस (पहला = स्रोत वीडियो, बाकी = बदलने वाले कैरेक्टर)"],["1st: source motion video","पहला: स्रोत मोशन वीडियो"],["2nd onward: character images (max 8)","दूसरे से: कैरेक्टर छवियाँ (अधिकतम 8)"],["Keep the source video audio","स्रोत वीडियो का ऑडियो रखें"],["In each character description, write who in the source video they replace (e.g. ","हर कैरेक्टर विवरण में लिखें कि वह स्रोत वीडियो में किसे बदलता है (उदा. "],["IN frame","IN फ्रेम"],["OUT frame","OUT फ्रेम"],["Reference images (max 8)","संदर्भ छवियाँ (अधिकतम 8)"],["Normal = IN→OUT change, references guide the look","सामान्य = IN→OUT बदलाव, संदर्भ लुक गाइड करते हैं"],["Identity lock = strongly fix face, hair & body from reference #1","पहचान = संदर्भ #1 का चेहरा, बाल और शरीर मजबूती से स्थिर करें"],["V2V = trace the source motion & camera onto other characters","V2V = मोशन और कैमरा दूसरे कैरेक्टरों पर ट्रेस"],["#1 = identity lock","#1 = पहचान लॉक"],["Simple idea (optional)","सरल आइडिया (वैकल्पिक)"],["e.g. She waves with a smile in a maid café and winks at the end. Slow camera push-in.","उदा.: वह मेड कैफ़े में मुस्कुराकर हाथ हिलाती है और अंत में आँख मारती है। कैमरा धीरे-धीरे पास आता है।"],["Conversion model (Ollama on this PC)","रूपांतरण मॉडल (इस PC पर Ollama)"],["Loading…","लोड हो रहा है…"],["✨ Convert to prompt","✨ प्रॉम्प्ट में बदलें"],["Prompt (conversion result lands here; edit freely)","प्रॉम्प्ट (रूपांतरण परिणाम यहाँ आएगा; स्वतंत्र रूप से संपादित करें)"],["Size","आकार"],["Duration (1–30 s)","अवधि (1–30 से)"],["Seed","सीड"],["▶ Generate","▶ जनरेट करें"],["➕ Add to queue","➕ कतार में जोड़ें"],["Idea","आइडिया"],["Convert & check","बदलें और जाँचें"],["Generate / queue","जनरेट / कतार"],["Preview & download","पूर्वावलोकन और डाउनलोड"],["Access key (for conversion & generation)","एक्सेस कुंजी (रूपांतरण और जनरेशन के लिए)"],["Enter the access key","एक्सेस कुंजी डालें"],["Finished videos appear in the job cards below with","पूरे हुए वीडियो नीचे जॉब कार्ड में"],["preview + download.","पूर्वावलोकन + डाउनलोड के साथ दिखेंगे।"],["Queue","कतार"],["Your jobs","आपके जॉब"],["Guide: ","मार्गदर्शक: "],["1024×576, ~5.2 s ≈ 130 s","1024×576, ~5.2 से ≈ 130 से"],["Generating","जनरेट हो रहा है"],["Converting prompt","प्रॉम्प्ट बदल रहे हैं"],["Idle — ready to generate","खाली — जनरेट के लिए तैयार"],["Status unavailable","स्थिति उपलब्ध नहीं"],["Cannot reach the server","सर्वर तक नहीं पहुँच सके"],["queue ","कतार "],[" jobs"," जॉब"],["elapsed ","बीता "],[" s"," से"],["You can add jobs to the queue","आप जॉब कतार में जोड़ सकते हैं"],["Ollama is converting. You can still queue jobs.","Ollama बदल रहा है। आप फिर भी कतार में जोड़ सकते हैं।"],["Enter an idea first","पहले आइडिया डालें"],["Enter a prompt first","पहले प्रॉम्प्ट डालें"],["Choose the source video first","पहले स्रोत वीडियो चुनें"],["Choose at least one character image","कम से कम एक कैरेक्टर छवि चुनें"],["No Ollama model found (auto-start will be tried on conversion)","कोई Ollama मॉडल नहीं मिला (रूपांतरण पर ऑटो-स्टार्ट आज़माया जाएगा)"],["Could not list models (auto-start will be tried on conversion)","मॉडल सूची नहीं मिल सकी (ऑटो-स्टार्ट आज़माया जाएगा)"],["Converting… ","बदल रहे हैं… "],["first run takes longer to load the model","पहली बार मॉडल लोड में ज़्यादा समय लगता है"],["Conversion done (","रूपांतरण पूरा ("],[" ). Check it, then press “▶ Generate”."," ). जाँचकर “▶ जनरेट करें” दबाएँ।"],["Conversion error: ","रूपांतरण त्रुटि: "],["Cancel error: ","रद्द त्रुटि: "],["Submit error: ","जमा त्रुटि: "],["Queued. ","कतार में। "],[" job(s) ahead (position "," जॉब आगे हैं (स्थिति "],["Generation started. You can queue more jobs while it runs.","जनरेशन शुरू। चलते समय और जोड़ सकते हैं।"],["Running","चल रहा है"],["Waiting #","प्रतीक्षा #"],["Cancelled","रद्द"],["Cancel","रद्द करें"],["Cancel this waiting job","इस प्रतीक्षा जॉब को रद्द करें"],["Done","पूरा"],["Error","त्रुटि"],["⬇ Download video","⬇ वीडियो डाउनलोड करें"],["Log","लॉग"],[" frames (24 fps)"," फ्रेम (24 fps)"],[" character description (who they replace)"," कैरेक्टर विवरण (किसे बदलता है)"],["e.g. the ","उदा. the "],["this UI","यह UI"],["another tela","दूसरा tela"],["Waiting to start","शुरू होने की प्रतीक्षा"],["Model loaded · generating","मॉडल लोड · जनरेट हो रहा है"],["Decoding","डीकोड हो रहा है"],["Loading model","मॉडल लोड हो रहा है"],["Analyzing prompt","प्रॉम्प्ट विश्लेषण"],["Waiting for external generation","बाहरी जनरेशन की प्रतीक्षा"],["Waiting for external generation: ","बाहरी जनरेशन की प्रतीक्षा: "],["External generation finished — starting now","बाहरी जनरेशन खत्म — अब शुरू"],["Identity-lock mode (Ref2VA, reference #1 = person)","पहचान मोड (Ref2VA, संदर्भ #1 = व्यक्ति)"],["Added identity-lock wording (face, hair length, body)","पहचान लॉक पाठ जोड़ा गया (चेहरा, बालों की लंबाई, शरीर)"],["Ollama model unloaded: ","Ollama मॉडल अनलोड: "],["tela render started","tela render शुरू"],["Wrong access key","गलत एक्सेस कुंजी"],["Job not found","जॉब नहीं मिला"],["Not finished yet","अभी पूरा नहीं"],["Not in the queue, so it cannot be cancelled","कतार में नहीं है, रद्द नहीं हो सकता"],["Broken JSON","JSON खराब है"],["An idea is required","आइडिया आवश्यक है"],["Idea must be 4000 characters or less","आइडिया 4000 अक्षर या कम होना चाहिए"],["A prompt is required","प्रॉम्प्ट आवश्यक है"],["V2V needs a source video first","V2V को पहले स्रोत वीडियो चाहिए"],["V2V needs at least one character image","V2V को कम से कम एक कैरेक्टर छवि चाहिए"],["Queue is full (max ","कतार भरी है (अधिकतम "],["please wait a bit","थोड़ा प्रतीक्षा करें"],["Cannot connect to Ollama. Start Ollama on this PC and retry.","Ollama से कनेक्ट नहीं हो सका। इस PC पर Ollama शुरू करके फिर कोशिश करें।"],["Ollama returned an empty reply. Convert again.","Ollama ने खाली जवाब दिया। फिर बदलें।"],[" is not on this PC. Available: "," इस PC पर नहीं है। उपलब्ध: "],["Model ","मॉडल "],["tela exit code ","tela एग्ज़िट कोड "],[". Check the end of the log.",". लॉग का अंत जाँचें।"],["Mode","मोड"],["Settings","सेटिंग्स"],["💾 SAVE FOLDER","💾 सहेजने का फ़ोल्डर"],["Clear","साफ़ करें"],["e.g. D:\\tela\\outputs (empty = job folder only)","उदा. D:\\\\tela\\\\outputs (खाली = केवल जॉब फ़ोल्डर)"],["Finished videos/images are also copied here (saved in this browser)","पूरे वीडियो/छवियाँ यहाँ भी कॉपी होती हैं (इस ब्राउज़र में सहेजा गया)"],["System","सिस्टम"],["Upscale","अपस्केल"],["Video / image file","वीडियो / छवि फ़ाइल"],["Scale","स्केल"],["Fit FHD (long edge 1920)","FHD फिट (लंबा किनारा 1920)"],["⬆ Upscale","⬆ अपस्केल"],["Choose a video/image to upscale","अपस्केल के लिए वीडियो/छवि चुनें"],["Upscale started","अपस्केल शुरू"],["Preparing upscale","अपस्केल तैयारी"],["Extracting frames","फ्रेम निकाल रहे हैं"],["Upscaling","अपस्केल हो रहा है"],["Re-encoding","फिर एन्कोड"],["Copied to save folder: ","सहेजने के फ़ोल्डर में कॉपी: "],["Save-folder copy failed (job itself done): ","सहेजने के फ़ोल्डर में कॉपी विफल (जॉब खुद पूरा): "],["Real-CUGAN is not on this PC. Check D:\\tela\\tools\\realcugan","Real-CUGAN इस PC पर नहीं है। D:\\\\tela\\\\tools\\\\realcugan जाँचें"],["Source finished job not found","स्रोत पूरा जॉब नहीं मिला"],["Upscale source must be a video or image file","अपस्केल स्रोत वीडियो या छवि फ़ाइल होना चाहिए"],["File must be 200 MB or less","फ़ाइल 200 MB या कम होनी चाहिए"],["Invalid save-folder path","सहेजने के फ़ोल्डर का पथ अमान्य"],["Save folder must be an absolute path like D:\\tela\\outputs","सहेजने का फ़ोल्डर D:\\\\tela\\\\outputs जैसा निरपेक्ष पथ होना चाहिए"],["Save folder cannot contain ..","सहेजने के फ़ोल्डर में .. नहीं हो सकता"],["Idle — ready","खाली — तैयार"],["Converting","बदल रहे हैं"],["⬇ Download image","⬇ छवि डाउनलोड करें"],["). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video.",") बाएँ/दाएँ के अलावा कपड़े/बाल का विवरण जोड़ने से भ्रम कम होता है। प्रॉम्प्ट खाली छोड़ सकते हैं। अवधि स्रोत वीडियो के अनुसार होती है।"],[" (face, hair length & body kept); #2 onward = outfit / props / background. With IN→OUT frames, motion heads toward that change."," (चेहरा, बालों की लंबाई और शरीर बना रहता है); दूसरे से = पोशाक / सामान / पृष्ठभूमि। IN→OUT फ्रेम के साथ गति उस बदलाव की ओर जाती है।"],["Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts.","रूपांतरण इस PC पर Ollama (स्थानीय LLM) पर चलता है — कुछ बाहर नहीं भेजा जाता। जनरेशन शुरू होने पर LLM VRAM से उतर जाता है।"],[" (measured). Longer durations take more time and risk more breakup (especially over 15 s)."," (मापा गया)। लंबी अवधि में ज़्यादा समय और टूटने का जोखिम होता है (खासकर 15 से से ज़्यादा)।"],["Even while generating, add the next job with “➕ Add to queue” — jobs run automatically in order (max 20 waiting, waiting jobs can be cancelled). If ComfyUI or another tela is busy, your job waits until it finishes.","जनरेट करते समय भी “➕ कतार में जोड़ें” से अगला जॉब जोड़ें — जॉब क्रम से अपने आप चलते हैं (अधिकतम 20 प्रतीक्षा, रद्द संभव)। ComfyUI या दूसरा tela व्यस्त हो तो आपका जॉब प्रतीक्षा करता है।"],["Last ~2 minutes (updates every 2 s). GPU/VRAM spike while generating.","पिछले ~2 मिनट (हर 2 से अपडेट)। जनरेट करते समय GPU/VRAM बढ़ जाते हैं।"],["Upscale video/images with Real-CUGAN (MIT, anime-tuned). The “⬆ Upscale” button on a finished job card runs the same scale.","Real-CUGAN (MIT, एनीमे-ट्यून) से वीडियो/छवियाँ अपस्केल करें। पूरे जॉब कार्ड का “⬆ अपस्केल” बटन वही स्केल चलाता है।"]]};
 const LANGS=["ja","en","zh-CN","zh-TW","ko","es","fr","de","pt-BR","ru","ar","hi"];
 const EN_SORTED=[...EN_MAP].sort((a,b)=>b[0].length-a[0].length);
 const TRANS_EXTRA={"zh-CN": [["📁 Browse", "📁 选择"], ["Choose save folder", "选择保存文件夹"], ["⬆ Up", "⬆ 上一级"], ["💽 Drives", "💽 驱动器"], ["Cancel", "取消"], ["Select this folder", "选择此文件夹"], ["No folders", "没有文件夹"], ["Cannot open folder", "无法打开文件夹"]], "zh-TW": [["📁 Browse", "📁 選擇"], ["Choose save folder", "選擇儲存資料夾"], ["⬆ Up", "⬆ 上一層"], ["💽 Drives", "💽 磁碟機"], ["Cancel", "取消"], ["Select this folder", "選擇此資料夾"], ["No folders", "沒有資料夾"], ["Cannot open folder", "無法開啟資料夾"]], "ko": [["📁 Browse", "📁 선택"], ["Choose save folder", "저장 폴더 선택"], ["⬆ Up", "⬆ 위로"], ["💽 Drives", "💽 드라이브"], ["Cancel", "취소"], ["Select this folder", "이 폴더 선택"], ["No folders", "폴더 없음"], ["Cannot open folder", "폴더를 열 수 없음"]], "es": [["📁 Browse", "📁 Examinar"], ["Choose save folder", "Elegir carpeta de guardado"], ["⬆ Up", "⬆ Subir"], ["💽 Drives", "💽 Unidades"], ["Cancel", "Cancelar"], ["Select this folder", "Seleccionar esta carpeta"], ["No folders", "Sin carpetas"], ["Cannot open folder", "No se puede abrir la carpeta"]], "fr": [["📁 Browse", "📁 Parcourir"], ["Choose save folder", "Choisir le dossier d’enregistrement"], ["⬆ Up", "⬆ Parent"], ["💽 Drives", "💽 Lecteurs"], ["Cancel", "Annuler"], ["Select this folder", "Sélectionner ce dossier"], ["No folders", "Aucun dossier"], ["Cannot open folder", "Impossible d’ouvrir le dossier"]], "de": [["📁 Browse", "📁 Durchsuchen"], ["Choose save folder", "Speicherordner wählen"], ["⬆ Up", "⬆ Nach oben"], ["💽 Drives", "💽 Laufwerke"], ["Cancel", "Abbrechen"], ["Select this folder", "Diesen Ordner wählen"], ["No folders", "Keine Ordner"], ["Cannot open folder", "Ordner kann nicht geöffnet werden"]], "pt-BR": [["📁 Browse", "📁 Procurar"], ["Choose save folder", "Escolher pasta de salvamento"], ["⬆ Up", "⬆ Subir"], ["💽 Drives", "💽 Unidades"], ["Cancel", "Cancelar"], ["Select this folder", "Selecionar esta pasta"], ["No folders", "Sem pastas"], ["Cannot open folder", "Não foi possível abrir a pasta"]], "ru": [["📁 Browse", "📁 Обзор"], ["Choose save folder", "Выбрать папку сохранения"], ["⬆ Up", "⬆ Вверх"], ["💽 Drives", "💽 Диски"], ["Cancel", "Отмена"], ["Select this folder", "Выбрать эту папку"], ["No folders", "Нет папок"], ["Cannot open folder", "Не удаётся открыть папку"]], "ar": [["📁 Browse", "📁 تصفح"], ["Choose save folder", "اختيار مجلد الحفظ"], ["⬆ Up", "⬆ لأعلى"], ["💽 Drives", "💽 محركات الأقراص"], ["Cancel", "إلغاء"], ["Select this folder", "اختيار هذا المجلد"], ["No folders", "لا توجد مجلدات"], ["Cannot open folder", "تعذر فتح المجلد"]], "hi": [["📁 Browse", "📁 चुनें"], ["Choose save folder", "सहेजने का फ़ोल्डर चुनें"], ["⬆ Up", "⬆ ऊपर"], ["💽 Drives", "💽 ड्राइव"], ["Cancel", "रद्द करें"], ["Select this folder", "यह फ़ोल्डर चुनें"], ["No folders", "कोई फ़ोल्डर नहीं"], ["Cannot open folder", "फ़ोल्डर नहीं खोल सके"]]};
+const TRANS_STORYBOARD={"zh-CN":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","左侧拖入图片，右侧写简短说明。将分镜转换为提示词，然后用“▶ Generate”生成。"],["Converting to prompt…","正在转换为提示词…"],["Converted to prompt (","已转换为提示词（"],["Could not convert to prompt: ","无法转换为提示词："],["Converted to prompt from descriptions, time ranges and cinema choices","已根据说明、时间区间和电影指定转换为提示词"],["Ollama conversion failed, so converted directly from the descriptions: ","Ollama 转换失败，因此直接根据说明转换为提示词："],["Ollama conversion (","Ollama 转换（"],[") + fixed storyboard block",") + 固定分镜块"]],"zh-TW":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","左側拖入圖片，右側寫簡短說明。將分鏡轉換為提示詞，然後用「▶ Generate」生成。"],["Converting to prompt…","正在轉換為提示詞…"],["Converted to prompt (","已轉換為提示詞（"],["Could not convert to prompt: ","無法轉換為提示詞："],["Converted to prompt from descriptions, time ranges and cinema choices","已根據說明、時間區間和電影指定轉換為提示詞"],["Ollama conversion failed, so converted directly from the descriptions: ","Ollama 轉換失敗，因此直接根據說明轉換為提示詞："],["Ollama conversion (","Ollama 轉換（"],[") + fixed storyboard block",") + 固定分鏡區塊"]],"ko":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","왼쪽에 이미지를 드래그하고 오른쪽에 간단한 설명을 입력하세요. 컷을 프롬프트로 변환한 뒤 “▶ Generate”로 생성하세요."],["Converting to prompt…","프롬프트로 변환 중…"],["Converted to prompt (","프롬프트로 변환했습니다 ("],["Could not convert to prompt: ","프롬프트로 변환할 수 없습니다: "],["Converted to prompt from descriptions, time ranges and cinema choices","설명, 시간 구간, 시네마 지정에서 프롬프트로 변환했습니다"],["Ollama conversion failed, so converted directly from the descriptions: ","Ollama 변환에 실패해 설명에서 직접 프롬프트로 변환했습니다: "],["Ollama conversion (","Ollama 변환 ("],[") + fixed storyboard block",") + 고정 스토리보드 블록"]],"es":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","Arrastra imágenes a la izquierda y escribe descripciones breves a la derecha. Convierte los cortes a prompt y genera con «▶ Generate»."],["Converting to prompt…","Convirtiendo a prompt…"],["Converted to prompt (","Convertido a prompt ("],["Could not convert to prompt: ","No se pudo convertir a prompt: "],["Converted to prompt from descriptions, time ranges and cinema choices","Convertido a prompt desde descripciones, intervalos de tiempo y ajustes de cine"],["Ollama conversion failed, so converted directly from the descriptions: ","La conversión de Ollama falló, así que se convirtió directamente desde las descripciones: "],["Ollama conversion (","Conversión de Ollama ("],[") + fixed storyboard block",") + bloque fijo de storyboard"]],"fr":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","Glissez les images à gauche, écrivez de courtes descriptions à droite. Convertissez les plans en prompt, puis générez avec « ▶ Generate »."],["Converting to prompt…","Conversion en prompt…"],["Converted to prompt (","Converti en prompt ("],["Could not convert to prompt: ","Impossible de convertir en prompt : "],["Converted to prompt from descriptions, time ranges and cinema choices","Converti en prompt à partir des descriptions, plages de temps et réglages cinéma"],["Ollama conversion failed, so converted directly from the descriptions: ","La conversion Ollama a échoué, conversion directe depuis les descriptions : "],["Ollama conversion (","Conversion Ollama ("],[") + fixed storyboard block",") + bloc storyboard fixe"]],"de":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","Bilder links hineinziehen, rechts kurze Beschreibungen schreiben. Schnitte in einen Prompt umwandeln und mit „▶ Generate“ generieren."],["Converting to prompt…","In Prompt umwandeln…"],["Converted to prompt (","In Prompt umgewandelt ("],["Could not convert to prompt: ","Konnte nicht in Prompt umwandeln: "],["Converted to prompt from descriptions, time ranges and cinema choices","Aus Beschreibungen, Zeitbereichen und Cinema-Einstellungen in Prompt umgewandelt"],["Ollama conversion failed, so converted directly from the descriptions: ","Ollama-Umwandlung fehlgeschlagen, daher direkt aus den Beschreibungen umgewandelt: "],["Ollama conversion (","Ollama-Umwandlung ("],[") + fixed storyboard block",") + fester Storyboard-Block"]],"pt-BR":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","Arraste imagens à esquerda e escreva descrições curtas à direita. Converta os cortes em prompt e gere com “▶ Generate”."],["Converting to prompt…","Convertendo em prompt…"],["Converted to prompt (","Convertido em prompt ("],["Could not convert to prompt: ","Não foi possível converter em prompt: "],["Converted to prompt from descriptions, time ranges and cinema choices","Convertido em prompt a partir de descrições, intervalos de tempo e ajustes de cinema"],["Ollama conversion failed, so converted directly from the descriptions: ","A conversão do Ollama falhou, então converteu diretamente das descrições: "],["Ollama conversion (","Conversão do Ollama ("],[") + fixed storyboard block",") + bloco fixo de storyboard"]],"ru":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","Перетащите изображения слева и напишите краткие описания справа. Преобразуйте кадры в промпт и генерируйте кнопкой «▶ Generate»."],["Converting to prompt…","Преобразование в промпт…"],["Converted to prompt (","Преобразовано в промпт ("],["Could not convert to prompt: ","Не удалось преобразовать в промпт: "],["Converted to prompt from descriptions, time ranges and cinema choices","Преобразовано в промпт из описаний, временных диапазонов и кинонастроек"],["Ollama conversion failed, so converted directly from the descriptions: ","Преобразование Ollama не удалось, поэтому преобразовано напрямую из описаний: "],["Ollama conversion (","Преобразование Ollama ("],[") + fixed storyboard block",") + фиксированный блок раскадровки"]],"ar":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","اسحب الصور إلى اليسار واكتب وصفًا قصيرًا على اليمين. حوّل اللقطات إلى موجّه ثم أنشئ باستخدام «▶ Generate»."],["Converting to prompt…","جارٍ التحويل إلى موجّه…"],["Converted to prompt (","تم التحويل إلى موجّه ("],["Could not convert to prompt: ","تعذّر التحويل إلى موجّه: "],["Converted to prompt from descriptions, time ranges and cinema choices","تم التحويل إلى موجّه من الأوصاف والنطاقات الزمنية وإعدادات السينما"],["Ollama conversion failed, so converted directly from the descriptions: ","فشل تحويل Ollama، فتم التحويل مباشرة من الأوصاف: "],["Ollama conversion (","تحويل Ollama ("],[") + fixed storyboard block",") + كتلة لوحة قصة ثابتة"]],"hi":[["Drag images on the left, write short descriptions on the right. Convert the cuts to a prompt, then generate with “▶ Generate”.","बाईं ओर छवियाँ ड्रैग करें, दाईं ओर छोटा विवरण लिखें। कट्स को प्रॉम्प्ट में बदलें, फिर “▶ Generate” से बनाएँ।"],["Converting to prompt…","प्रॉम्प्ट में बदला जा रहा है…"],["Converted to prompt (","प्रॉम्प्ट में बदल दिया ("],["Could not convert to prompt: ","प्रॉम्प्ट में नहीं बदल सके: "],["Converted to prompt from descriptions, time ranges and cinema choices","विवरण, समय-सीमा और सिनेमा सेटिंग से प्रॉम्प्ट में बदला गया"],["Ollama conversion failed, so converted directly from the descriptions: ","Ollama रूपांतरण विफल रहा, इसलिए विवरण से सीधे बदला गया: "],["Ollama conversion (","Ollama रूपांतरण ("],[") + fixed storyboard block",") + निश्चित स्टोरीबोर्ड ब्लॉक"]]};
 const TRANS_AUDIO={"zh-CN": [["🎙 Include voice", "🎙 加入语音"], ["🔊 Include sound effects", "🔊 加入音效"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "两者都关＝无声。也可以只选语音或只选音效。V2V 时关掉其中一项将不复用源音频，只生成所选声音。"], ["Audio", "音频"]], "zh-TW": [["🎙 Include voice", "🎙 加入語音"], ["🔊 Include sound effects", "🔊 加入音效"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "兩者都關＝無聲。也可以只選語音或只選音效。V2V 時關掉其中一項將不複用來源音訊，只生成所選聲音。"], ["Audio", "音訊"]], "ko": [["🎙 Include voice", "🎙 음성 넣기"], ["🔊 Include sound effects", "🔊 효과음 넣기"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "둘 다 끄면 무음입니다. 음성만/효과음만도 선택할 수 있습니다. V2V에서 하나를 끄면 원본 오디오를 재사용하지 않고 선택한 소리만 생성합니다."], ["Audio", "오디오"]], "es": [["🎙 Include voice", "🎙 Incluir voz"], ["🔊 Include sound effects", "🔊 Incluir efectos de sonido"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Ambos desactivados = silencio. También puedes elegir solo voz o solo efectos. En V2V con uno desactivado, el audio original no se reutiliza: solo se genera el sonido seleccionado."], ["Audio", "Audio"]], "fr": [["🎙 Include voice", "🎙 Inclure la voix"], ["🔊 Include sound effects", "🔊 Inclure les effets sonores"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Les deux désactivés = silence. Voix seule ou effets seuls sont aussi possibles. En V2V avec l’un désactivé, l’audio source n’est pas réutilisé : seul le son sélectionné est généré."], ["Audio", "Audio"]], "de": [["🎙 Include voice", "🎙 Stimme einfügen"], ["🔊 Include sound effects", "🔊 Soundeffekte einfügen"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Beides aus = stumm. Nur Stimme oder nur Soundeffekte geht auch. Bei V2V mit einer Option aus wird der Originalton nicht wiederverwendet – nur der gewählte Ton wird erzeugt."], ["Audio", "Audio"]], "pt-BR": [["🎙 Include voice", "🎙 Incluir voz"], ["🔊 Include sound effects", "🔊 Incluir efeitos sonoros"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Ambos desligados = silêncio. Só voz ou só efeitos também funciona. No V2V com um desligado, o áudio original não é reutilizado — só o som selecionado é gerado."], ["Audio", "Áudio"]], "ru": [["🎙 Include voice", "🎙 Добавить голос"], ["🔊 Include sound effects", "🔊 Добавить звуковые эффекты"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Оба выключены = тишина. Можно выбрать только голос или только эффекты. В V2V при одном выключенном исходный звук не используется — генерируется только выбранный звук."], ["Audio", "Аудио"]], "ar": [["🎙 Include voice", "🎙 تضمين الصوت"], ["🔊 Include sound effects", "🔊 تضمين المؤثرات الصوتية"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "إيقاف كليهما = صامت. يمكن اختيار الصوت فقط أو المؤثرات فقط. في V2V عند إيقاف أحدهما لا يُعاد استخدام الصوت الأصلي، بل يُولَّد الصوت المحدد فقط."], ["Audio", "الصوت"]], "hi": [["🎙 Include voice", "🎙 आवाज़ शामिल करें"], ["🔊 Include sound effects", "🔊 ध्वनि प्रभाव शामिल करें"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "दोनों बंद = मौन। केवल आवाज़ या केवल ध्वनि प्रभाव भी चुन सकते हैं। V2V में एक बंद होने पर मूल ऑडियो दोबारा उपयोग नहीं होता — केवल चुनी हुई ध्वनि बनती है।"], ["Audio", "ऑडियो"]]};
 for(const k in TRANS_AUDIO){TRANS[k]=(TRANS[k]||[]).concat(TRANS_AUDIO[k])}
 for(const k in TRANS_EXTRA){TRANS[k]=(TRANS[k]||[]).concat(TRANS_EXTRA[k])}
+for(const k in TRANS_STORYBOARD){TRANS[k]=(TRANS[k]||[]).concat(TRANS_STORYBOARD[k])}
+const TRANS_DIALOGUE={"zh-CN":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","左侧拖入图片，右侧写简短说明和台词（可留空）。将分镜转换为提示词，然后用“▶ Generate”生成。"],["Short description (e.g. a woman smiles beside a bottle in a white studio)","简短说明（例：白色影棚里女性模特在瓶子旁微笑）"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 台词（可选，可留空；用日语说出，例：「行くぞ！」）"]],
+"zh-TW":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","左側拖入圖片，右側寫簡短說明和台詞（可留空）。將分鏡轉換為提示詞，然後用「▶ Generate」生成。"],["Short description (e.g. a woman smiles beside a bottle in a white studio)","簡短說明（例：白色攝影棚裡女性模特在瓶子旁微笑）"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 台詞（可選，可留空；用日語說出，例：「行くぞ！」）"]],
+"ko":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","왼쪽에 이미지를 드래그하고 오른쪽에 간단한 설명과 대사(비워도 됨)를 입력하세요. 컷을 프롬프트로 변환한 뒤 “▶ Generate”로 생성하세요."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","간단한 설명 (예: 흰 스튜디오에서 여성 모델이 병 옆에서 미소 짓는다)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 대사 (선택, 비워도 됨; 일본어로 말합니다. 예: 「行くぞ！」)"]],
+"es":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","Arrastra imágenes a la izquierda; a la derecha escribe una descripción breve y un diálogo opcional (puede quedar vacío). Convierte los cortes a prompt y genera con «▶ Generate»."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","Descripción breve (p. ej. una mujer sonríe junto a una botella en un estudio blanco)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 Diálogo (opcional, puede quedar vacío; se dice en japonés, p. ej. 「行くぞ！」)"]],
+"fr":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","Glissez les images à gauche ; à droite, écrivez une courte description et un dialogue facultatif (peut rester vide). Convertissez les plans en prompt, puis générez avec « ▶ Generate »."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","Courte description (p. ex. une femme sourit près d'une bouteille dans un studio blanc)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 Dialogue (facultatif, peut rester vide ; dit en japonais, p. ex. 「行くぞ！」)"]],
+"de":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","Bilder links hineinziehen; rechts kurze Beschreibung und optionalen Dialog schreiben (darf leer bleiben). Schnitte in einen Prompt umwandeln und mit „▶ Generate“ generieren."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","Kurze Beschreibung (z. B. eine Frau lächelt neben einer Flasche in einem weißen Studio)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 Dialog (optional, darf leer bleiben; auf Japanisch gesprochen, z. B. 「行くぞ！」)"]],
+"pt-BR":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","Arraste imagens à esquerda; à direita escreva uma descrição curta e um diálogo opcional (pode ficar vazio). Converta os cortes em prompt e gere com “▶ Generate”."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","Descrição curta (ex.: uma mulher sorri ao lado de uma garrafa em um estúdio branco)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 Diálogo (opcional, pode ficar vazio; falado em japonês, ex.: 「行くぞ！」)"]],
+"ru":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","Перетащите изображения слева; справа напишите краткое описание и необязательную реплику (можно оставить пустой). Преобразуйте кадры в промпт и генерируйте кнопкой «▶ Generate»."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","Краткое описание (напр. женщина улыбается рядом с бутылкой в белой студии)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 Реплика (необязательно, можно пусто; произносится по-японски, напр. 「行くぞ！」)"]],
+"ar":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","اسحب الصور إلى اليسار؛ وعلى اليمين اكتب وصفًا قصيرًا وحوارًا اختياريًا (يمكن تركه فارغًا). حوّل اللقطات إلى موجّه ثم أنشئ باستخدام «▶ Generate»."],["Short description (e.g. a woman smiles beside a bottle in a white studio)","وصف قصير (مثال: امرأة تبتسم بجانب زجاجة في استوديو أبيض)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 الحوار (اختياري، يمكن تركه فارغًا؛ يُنطق باليابانية، مثال: 「行くぞ！」)"]],
+"hi":[["Drag images on the left; on the right write a short description and optional dialogue (may be empty). Convert the cuts to a prompt, then generate with “▶ Generate”.","बाईं ओर छवियाँ ड्रैग करें; दाईं ओर छोटा विवरण और वैकल्पिक संवाद लिखें (खाली छोड़ सकते हैं)। कट्स को प्रॉम्प्ट में बदलें, फिर “▶ Generate” से बनाएँ।"],["Short description (e.g. a woman smiles beside a bottle in a white studio)","छोटा विवरण (उदा. सफेद स्टूडियो में बोतल के पास मुस्कुराती महिला)"],["💬 Dialogue (optional, may be empty; spoken in Japanese, e.g. 「行くぞ！」)","💬 संवाद (वैकल्पिक, खाली छोड़ सकते हैं; जापानी में बोला जाएगा, उदा. 「行くぞ！」)"]]};
+for(const k in TRANS_DIALOGUE){TRANS[k]=(TRANS[k]||[]).concat(TRANS_DIALOGUE[k])}
+const TRANS_DIALOGUE2={"zh-CN": [["🎙 Dialogue (Japanese, optional)", "🎙 台词（日语，可选）"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "填写说话者、声音、开始秒和台词后，会以官方格式原样插入提示词的对应时间。Ollama 转换不会改动台词，语音会自动开启。短台词更稳定（参考：约每3秒一句）。"], ["+ Add line", "+ 添加台词"], ["Speaker", "说话者"], ["Voice description", "声音说明"], ["Start (s, optional)", "开始秒（可选）"], ["Japanese line (multi-line OK)", "日语台词（可多行）"], ["e.g. young woman hero (English recommended)", "例：young woman hero（推荐英文）"], ["e.g. a bright, energetic voice", "例：a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "例：1.0（留空=自动）"], ["e.g. 変身！", "例：変身！"], ["Remove line", "删除台词"], ["Dialogue is limited to 12 lines.", "台词最多12行。"], ["Seconds from cut start (optional)", "距镜头开始的秒数（可选）"], ["0 (blank = cut start)", "0（留空=镜头开始）"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 本镜头的台词（日语，可选，可多行。例：「行くぞ！」）"], ["Duration", "时长"], ["Auto", "自动"], ["Remove cut", "删除镜头"], ["Remove image", "移除图片"]], "zh-TW": [["🎙 Dialogue (Japanese, optional)", "🎙 台詞（日語，可選）"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "填寫說話者、聲音、開始秒和台詞後，會以官方格式原樣插入提示詞的對應時間。Ollama 轉換不會改動台詞，語音會自動開啟。短台詞更穩定（參考：約每3秒一句）。"], ["+ Add line", "+ 新增台詞"], ["Speaker", "說話者"], ["Voice description", "聲音說明"], ["Start (s, optional)", "開始秒（可選）"], ["Japanese line (multi-line OK)", "日語台詞（可多行）"], ["e.g. young woman hero (English recommended)", "例：young woman hero（推薦英文）"], ["e.g. a bright, energetic voice", "例：a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "例：1.0（留空=自動）"], ["e.g. 変身！", "例：変身！"], ["Remove line", "刪除台詞"], ["Dialogue is limited to 12 lines.", "台詞最多12行。"], ["Seconds from cut start (optional)", "距鏡頭開始的秒數（可選）"], ["0 (blank = cut start)", "0（留空=鏡頭開始）"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 本鏡頭的台詞（日語，可選，可多行。例：「行くぞ！」）"], ["Duration", "時長"], ["Auto", "自動"], ["Remove cut", "刪除鏡頭"], ["Remove image", "移除圖片"]], "ko": [["🎙 Dialogue (Japanese, optional)", "🎙 대사 (일본어, 선택)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "화자·목소리·시작 초·대사를 입력하면 공식 형식으로 프롬프트의 해당 시간에 그대로 들어갑니다. Ollama 변환이 대사를 바꾸지 않으며 음성이 자동으로 켜집니다. 짧은 대사가 안정적입니다 (기준: 약 3초에 한 문장)."], ["+ Add line", "+ 대사 추가"], ["Speaker", "화자"], ["Voice description", "목소리 설명"], ["Start (s, optional)", "시작 초 (선택)"], ["Japanese line (multi-line OK)", "일본어 대사 (여러 줄 가능)"], ["e.g. young woman hero (English recommended)", "예: young woman hero (영어 권장)"], ["e.g. a bright, energetic voice", "예: a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "예: 1.0 (비우면 자동)"], ["e.g. 変身！", "예: 変身！"], ["Remove line", "대사 삭제"], ["Dialogue is limited to 12 lines.", "대사는 최대 12줄입니다."], ["Seconds from cut start (optional)", "컷 시작부터의 초 (선택)"], ["0 (blank = cut start)", "0 (비우면 컷 시작)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 이 컷의 대사 (일본어, 선택, 여러 줄 가능. 예: 「行くぞ！」)"], ["Duration", "길이"], ["Auto", "자동"], ["Remove cut", "컷 삭제"], ["Remove image", "이미지 제거"]], "es": [["🎙 Dialogue (Japanese, optional)", "🎙 Diálogo (japonés, opcional)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "Añade hablante, voz, segundo de inicio y frase: se inserta tal cual en el prompt en ese momento, en el formato oficial. Ollama nunca reescribe la frase y la voz se activa automáticamente. Las frases cortas son más estables (guía: una frase cada ~3 s)."], ["+ Add line", "+ Añadir frase"], ["Speaker", "Hablante"], ["Voice description", "Descripción de la voz"], ["Start (s, optional)", "Inicio (s, opcional)"], ["Japanese line (multi-line OK)", "Frase en japonés (varias líneas OK)"], ["e.g. young woman hero (English recommended)", "p. ej. young woman hero (inglés recomendado)"], ["e.g. a bright, energetic voice", "p. ej. a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "p. ej. 1.0 (vacío = auto)"], ["e.g. 変身！", "p. ej. 変身！"], ["Remove line", "Quitar frase"], ["Dialogue is limited to 12 lines.", "El diálogo está limitado a 12 frases."], ["Seconds from cut start (optional)", "Segundos desde el inicio del corte (opcional)"], ["0 (blank = cut start)", "0 (vacío = inicio del corte)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 Diálogo en este corte (japonés, opcional, varias líneas OK, p. ej. 「行くぞ！」)"], ["Duration", "Duración"], ["Auto", "Auto"], ["Remove cut", "Quitar corte"], ["Remove image", "Quitar imagen"]], "fr": [["🎙 Dialogue (Japanese, optional)", "🎙 Dialogue (japonais, facultatif)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "Ajoutez locuteur, voix, seconde de début et réplique : elle est insérée telle quelle dans le prompt au moment voulu, au format officiel. Ollama ne réécrit jamais la réplique et la voix s'active automatiquement. Les répliques courtes sont plus stables (repère : une réplique par ~3 s)."], ["+ Add line", "+ Ajouter une réplique"], ["Speaker", "Locuteur"], ["Voice description", "Description de la voix"], ["Start (s, optional)", "Début (s, facultatif)"], ["Japanese line (multi-line OK)", "Réplique en japonais (plusieurs lignes OK)"], ["e.g. young woman hero (English recommended)", "p. ex. young woman hero (anglais recommandé)"], ["e.g. a bright, energetic voice", "p. ex. a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "p. ex. 1.0 (vide = auto)"], ["e.g. 変身！", "p. ex. 変身！"], ["Remove line", "Retirer la réplique"], ["Dialogue is limited to 12 lines.", "Le dialogue est limité à 12 répliques."], ["Seconds from cut start (optional)", "Secondes depuis le début du plan (facultatif)"], ["0 (blank = cut start)", "0 (vide = début du plan)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 Dialogue de ce plan (japonais, facultatif, plusieurs lignes OK, p. ex. 「行くぞ！」)"], ["Duration", "Durée"], ["Auto", "Auto"], ["Remove cut", "Retirer le plan"], ["Remove image", "Retirer l'image"]], "de": [["🎙 Dialogue (Japanese, optional)", "🎙 Dialog (Japanisch, optional)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "Sprecher, Stimme, Startsekunde und Zeile eingeben — sie wird im offiziellen Format unverändert an dieser Stelle in den Prompt eingefügt. Ollama schreibt die Zeile nie um, und die Stimme schaltet sich automatisch ein. Kurze Zeilen sind stabiler (Richtwert: eine Zeile pro ~3 s)."], ["+ Add line", "+ Zeile hinzufügen"], ["Speaker", "Sprecher"], ["Voice description", "Stimmbeschreibung"], ["Start (s, optional)", "Start (s, optional)"], ["Japanese line (multi-line OK)", "Japanische Zeile (mehrzeilig OK)"], ["e.g. young woman hero (English recommended)", "z. B. young woman hero (Englisch empfohlen)"], ["e.g. a bright, energetic voice", "z. B. a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "z. B. 1.0 (leer = auto)"], ["e.g. 変身！", "z. B. 変身！"], ["Remove line", "Zeile entfernen"], ["Dialogue is limited to 12 lines.", "Dialog ist auf 12 Zeilen begrenzt."], ["Seconds from cut start (optional)", "Sekunden ab Schnittbeginn (optional)"], ["0 (blank = cut start)", "0 (leer = Schnittbeginn)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 Dialog in diesem Schnitt (Japanisch, optional, mehrzeilig OK, z. B. 「行くぞ！」)"], ["Duration", "Dauer"], ["Auto", "Auto"], ["Remove cut", "Schnitt entfernen"], ["Remove image", "Bild entfernen"]], "pt-BR": [["🎙 Dialogue (Japanese, optional)", "🎙 Diálogo (japonês, opcional)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "Adicione falante, voz, segundo de início e fala — ela é inserida sem alterações no prompt naquele momento, no formato oficial. O Ollama nunca reescreve a fala e a voz liga automaticamente. Falas curtas são mais estáveis (guia: uma fala a cada ~3 s)."], ["+ Add line", "+ Adicionar fala"], ["Speaker", "Falante"], ["Voice description", "Descrição da voz"], ["Start (s, optional)", "Início (s, opcional)"], ["Japanese line (multi-line OK)", "Fala em japonês (várias linhas OK)"], ["e.g. young woman hero (English recommended)", "ex.: young woman hero (inglês recomendado)"], ["e.g. a bright, energetic voice", "ex.: a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "ex.: 1.0 (vazio = auto)"], ["e.g. 変身！", "ex.: 変身！"], ["Remove line", "Remover fala"], ["Dialogue is limited to 12 lines.", "O diálogo é limitado a 12 falas."], ["Seconds from cut start (optional)", "Segundos desde o início do corte (opcional)"], ["0 (blank = cut start)", "0 (vazio = início do corte)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 Diálogo neste corte (japonês, opcional, várias linhas OK, ex.: 「行くぞ！」)"], ["Duration", "Duração"], ["Auto", "Auto"], ["Remove cut", "Remover corte"], ["Remove image", "Remover imagem"]], "ru": [["🎙 Dialogue (Japanese, optional)", "🎙 Диалог (японский, необязательно)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "Укажите говорящего, голос, секунду начала и реплику — она вставится в промпт без изменений в нужное время в официальном формате. Ollama никогда не переписывает реплику, а голос включается автоматически. Короткие реплики стабильнее (ориентир: одна реплика на ~3 с)."], ["+ Add line", "+ Добавить реплику"], ["Speaker", "Говорящий"], ["Voice description", "Описание голоса"], ["Start (s, optional)", "Начало (с, необязательно)"], ["Japanese line (multi-line OK)", "Японская реплика (можно несколько строк)"], ["e.g. young woman hero (English recommended)", "напр. young woman hero (рекомендуется английский)"], ["e.g. a bright, energetic voice", "напр. a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "напр. 1.0 (пусто = авто)"], ["e.g. 変身！", "напр. 変身！"], ["Remove line", "Убрать реплику"], ["Dialogue is limited to 12 lines.", "Диалог ограничен 12 репликами."], ["Seconds from cut start (optional)", "Секунды от начала кадра (необязательно)"], ["0 (blank = cut start)", "0 (пусто = начало кадра)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 Диалог в этом кадре (японский, необязательно, несколько строк OK, напр. 「行くぞ！」)"], ["Duration", "Длительность"], ["Auto", "Авто"], ["Remove cut", "Убрать кадр"], ["Remove image", "Убрать изображение"]], "ar": [["🎙 Dialogue (Japanese, optional)", "🎙 الحوار (ياباني، اختياري)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "أضف المتحدث والصوت وثانية البدء والسطر — يُدرج كما هو في الموجّه في ذلك الوقت بالتنسيق الرسمي. لا يعيد Ollama كتابة السطر أبدًا، ويُفعَّل الصوت تلقائيًا. الأسطر القصيرة أكثر استقرارًا (دليل: سطر واحد كل ~3 ثوانٍ)."], ["+ Add line", "+ إضافة سطر"], ["Speaker", "المتحدث"], ["Voice description", "وصف الصوت"], ["Start (s, optional)", "البدء (ث، اختياري)"], ["Japanese line (multi-line OK)", "سطر ياباني (متعدد الأسطر مسموح)"], ["e.g. young woman hero (English recommended)", "مثال: young woman hero (يُنصح بالإنجليزية)"], ["e.g. a bright, energetic voice", "مثال: a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "مثال: 1.0 (فارغ = تلقائي)"], ["e.g. 変身！", "مثال: 変身！"], ["Remove line", "حذف السطر"], ["Dialogue is limited to 12 lines.", "الحوار محدود بـ 12 سطرًا."], ["Seconds from cut start (optional)", "ثوانٍ من بداية اللقطة (اختياري)"], ["0 (blank = cut start)", "0 (فارغ = بداية اللقطة)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 حوار هذه اللقطة (ياباني، اختياري، متعدد الأسطر مسموح، مثال: 「行くぞ！」)"], ["Duration", "المدة"], ["Auto", "تلقائي"], ["Remove cut", "حذف اللقطة"], ["Remove image", "إزالة الصورة"]], "hi": [["🎙 Dialogue (Japanese, optional)", "🎙 संवाद (जापानी, वैकल्पिक)"], ["Add speaker, voice, start time and line — it is inserted verbatim into the prompt at that time in the official format. Ollama never rewrites the line, and voice turns ON automatically. Short lines are most stable (guide: one line per ~3 s).", "वक्ता, आवाज़, शुरू का सेकंड और पंक्ति डालें — यह आधिकारिक प्रारूप में उसी समय प्रॉम्प्ट में बिना बदलाव डल जाती है। Ollama पंक्ति को कभी नहीं बदलता और आवाज़ अपने आप चालू हो जाती है। छोटी पंक्तियाँ ज़्यादा स्थिर हैं (मार्गदर्शन: हर ~3 सेकंड में एक पंक्ति)।"], ["+ Add line", "+ पंक्ति जोड़ें"], ["Speaker", "वक्ता"], ["Voice description", "आवाज़ का विवरण"], ["Start (s, optional)", "शुरू (सेकंड, वैकल्पिक)"], ["Japanese line (multi-line OK)", "जापानी पंक्ति (कई पंक्तियाँ ठीक हैं)"], ["e.g. young woman hero (English recommended)", "उदा. young woman hero (अंग्रेज़ी अनुशंसित)"], ["e.g. a bright, energetic voice", "उदा. a bright, energetic voice"], ["e.g. 1.0 (blank = auto)", "उदा. 1.0 (खाली = ऑटो)"], ["e.g. 変身！", "उदा. 変身！"], ["Remove line", "पंक्ति हटाएँ"], ["Dialogue is limited to 12 lines.", "संवाद अधिकतम 12 पंक्तियों तक है।"], ["Seconds from cut start (optional)", "कट शुरू से सेकंड (वैकल्पिक)"], ["0 (blank = cut start)", "0 (खाली = कट शुरू)"], ["💬 Dialogue in this cut (Japanese, optional, multi-line OK, e.g. 「行くぞ！」)", "💬 इस कट का संवाद (जापानी, वैकल्पिक, कई पंक्तियाँ ठीक हैं, उदा. 「行くぞ！」)"], ["Duration", "अवधि"], ["Auto", "ऑटो"], ["Remove cut", "कट हटाएँ"], ["Remove image", "छवि हटाएँ"]]};
+for(const k in TRANS_DIALOGUE2){TRANS[k]=(TRANS[k]||[]).concat(TRANS_DIALOGUE2[k])}
+
+const TRANS_QCFIX={"zh-CN":[["🛠 Regenerate with QC fixes","🛠 按 QC 指出重新生成"],["Fix direction","修正方向"],["New seed","新种子"],["Same seed","相同种子"],["Seed","种子"],["Queueing…","加入队列中…"],["Regeneration error: ","重新生成错误："],["No fixable issues found (no need to regenerate)","没有可修正的问题（无需重新生成）"],["Smaller, slower face/hand movement","脸和手的动作更小更慢"],["Sharper focus, crisper edges","更锐利、轮廓更清晰"],["Stronger no-text / no-logo","强化无文字/无标志"],["No black frames, brighter","无黑帧、更明亮"],["Raise brightness","提高亮度"],["Keep moving, no freeze","持续运动、不冻结"],["Smooth, no sudden changes or cuts","平滑、无突变无剪切"],["Make sure audio is included","确保包含音频"],["Queued a QC-fix regeneration. Fixes: ","已加入 QC 修正重新生成队列。修正："]],
+"zh-TW":[["🛠 Regenerate with QC fixes","🛠 依 QC 指出重新生成"],["Fix direction","修正方向"],["New seed","新種子"],["Same seed","相同種子"],["Seed","種子"],["Queueing…","加入佇列中…"],["Regeneration error: ","重新生成錯誤："],["No fixable issues found (no need to regenerate)","沒有可修正的問題（無需重新生成）"],["Smaller, slower face/hand movement","臉和手的動作更小更慢"],["Sharper focus, crisper edges","更銳利、輪廓更清晰"],["Stronger no-text / no-logo","強化無文字/無標誌"],["No black frames, brighter","無黑幀、更明亮"],["Raise brightness","提高亮度"],["Keep moving, no freeze","持續運動、不凍結"],["Smooth, no sudden changes or cuts","平滑、無突變無剪切"],["Make sure audio is included","確保包含音訊"],["Queued a QC-fix regeneration. Fixes: ","已加入 QC 修正重新生成佇列。修正："]],
+"ko":[["🛠 Regenerate with QC fixes","🛠 QC 지적대로 재생성"],["Fix direction","수정 방향"],["New seed","새 시드"],["Same seed","같은 시드"],["Seed","시드"],["Queueing…","큐에 넣는 중…"],["Regeneration error: ","재생성 오류: "],["No fixable issues found (no need to regenerate)","수정할 지적이 없음 (재생성 불필요)"],["Smaller, slower face/hand movement","얼굴·손 움직임을 작고 느리게"],["Sharper focus, crisper edges","선명하게, 윤곽 또렷하게"],["Stronger no-text / no-logo","문자·로고 없음 강화"],["No black frames, brighter","검은 프레임 없이 밝게"],["Raise brightness","밝기 올리기"],["Keep moving, no freeze","멈추지 않고 계속 움직이기"],["Smooth, no sudden changes or cuts","급변·컷 없이 부드럽게"],["Make sure audio is included","오디오 확실히 넣기"],["Queued a QC-fix regeneration. Fixes: ","QC 수정 재생성을 큐에 넣음. 수정: "]],
+"es":[["🛠 Regenerate with QC fixes","🛠 Regenerar con correcciones QC"],["Fix direction","Dirección de corrección"],["New seed","Semilla nueva"],["Same seed","Misma semilla"],["Seed","Semilla"],["Queueing…","Encolando…"],["Regeneration error: ","Error de regeneración: "],["No fixable issues found (no need to regenerate)","Sin problemas corregibles (no hace falta regenerar)"],["Smaller, slower face/hand movement","Movimientos de cara/manos más pequeños y lentos"],["Sharper focus, crisper edges","Enfoque más nítido, bordes definidos"],["Stronger no-text / no-logo","Sin texto ni logos, reforzado"],["No black frames, brighter","Sin fotogramas negros, más brillo"],["Raise brightness","Subir el brillo"],["Keep moving, no freeze","Movimiento continuo, sin congelar"],["Smooth, no sudden changes or cuts","Suave, sin cambios bruscos ni cortes"],["Make sure audio is included","Asegurar el audio"],["Queued a QC-fix regeneration. Fixes: ","Regeneración con correcciones QC en cola. Correcciones: "]],
+"fr":[["🛠 Regenerate with QC fixes","🛠 Régénérer avec corrections QC"],["Fix direction","Sens des corrections"],["New seed","Nouvelle graine"],["Same seed","Même graine"],["Seed","Graine"],["Queueing…","Mise en file…"],["Regeneration error: ","Erreur de régénération : "],["No fixable issues found (no need to regenerate)","Aucun problème corrigeable (régénération inutile)"],["Smaller, slower face/hand movement","Mouvements visage/mains plus petits et lents"],["Sharper focus, crisper edges","Mise au point nette, contours précis"],["Stronger no-text / no-logo","Sans texte ni logo, renforcé"],["No black frames, brighter","Pas d'images noires, plus lumineux"],["Raise brightness","Augmenter la luminosité"],["Keep moving, no freeze","Mouvement continu, sans gel"],["Smooth, no sudden changes or cuts","Fluide, sans changements brusques ni coupes"],["Make sure audio is included","Inclure l'audio à coup sûr"],["Queued a QC-fix regeneration. Fixes: ","Régénération avec corrections QC en file. Corrections : "]],
+"de":[["🛠 Regenerate with QC fixes","🛠 Mit QC-Korrekturen neu generieren"],["Fix direction","Korrekturrichtung"],["New seed","Neuer Seed"],["Same seed","Gleicher Seed"],["Seed","Seed"],["Queueing…","Wird eingereiht…"],["Regeneration error: ","Fehler bei Neugenerierung: "],["No fixable issues found (no need to regenerate)","Keine korrigierbaren Hinweise (keine Neugenerierung nötig)"],["Smaller, slower face/hand movement","Kleinere, langsamere Gesichts-/Handbewegungen"],["Sharper focus, crisper edges","Schärferer Fokus, klare Kanten"],["Stronger no-text / no-logo","Stärker: kein Text / kein Logo"],["No black frames, brighter","Keine Schwarzframes, heller"],["Raise brightness","Helligkeit erhöhen"],["Keep moving, no freeze","Ständig in Bewegung, kein Einfrieren"],["Smooth, no sudden changes or cuts","Sanft, keine Sprünge oder Schnitte"],["Make sure audio is included","Audio sicher einfügen"],["Queued a QC-fix regeneration. Fixes: ","QC-Korrektur-Neugenerierung eingereiht. Korrekturen: "]],
+"pt-BR":[["🛠 Regenerate with QC fixes","🛠 Regenerar com correções de QC"],["Fix direction","Direção das correções"],["New seed","Nova seed"],["Same seed","Mesma seed"],["Seed","Seed"],["Queueing…","Enfileirando…"],["Regeneration error: ","Erro de regeneração: "],["No fixable issues found (no need to regenerate)","Sem problemas corrigíveis (sem necessidade de regenerar)"],["Smaller, slower face/hand movement","Movimentos de rosto/mãos menores e mais lentos"],["Sharper focus, crisper edges","Foco mais nítido, bordas definidas"],["Stronger no-text / no-logo","Sem texto/logo reforçado"],["No black frames, brighter","Sem quadros pretos, mais brilho"],["Raise brightness","Aumentar o brilho"],["Keep moving, no freeze","Movimento contínuo, sem congelar"],["Smooth, no sudden changes or cuts","Suave, sem mudanças bruscas ou cortes"],["Make sure audio is included","Garantir o áudio"],["Queued a QC-fix regeneration. Fixes: ","Regeneração com correções de QC na fila. Correções: "]],
+"ru":[["🛠 Regenerate with QC fixes","🛠 Перегенерировать с исправлениями QC"],["Fix direction","Направление исправлений"],["New seed","Новый сид"],["Same seed","Тот же сид"],["Seed","Сид"],["Queueing…","Добавление в очередь…"],["Regeneration error: ","Ошибка перегенерации: "],["No fixable issues found (no need to regenerate)","Исправимых замечаний нет (перегенерация не нужна)"],["Smaller, slower face/hand movement","Меньше и медленнее движения лица/рук"],["Sharper focus, crisper edges","Резче фокус, чётче контуры"],["Stronger no-text / no-logo","Усилить: без текста и логотипов"],["No black frames, brighter","Без чёрных кадров, ярче"],["Raise brightness","Повысить яркость"],["Keep moving, no freeze","Постоянное движение, без зависания"],["Smooth, no sudden changes or cuts","Плавно, без резких изменений и склеек"],["Make sure audio is included","Обязательно включить звук"],["Queued a QC-fix regeneration. Fixes: ","Перегенерация с исправлениями QC в очереди. Исправления: "]],
+"ar":[["🛠 Regenerate with QC fixes","🛠 إعادة التوليد مع إصلاحات QC"],["Fix direction","اتجاه الإصلاح"],["New seed","بذرة جديدة"],["Same seed","نفس البذرة"],["Seed","البذرة"],["Queueing…","جارٍ الإضافة إلى القائمة…"],["Regeneration error: ","خطأ في إعادة التوليد: "],["No fixable issues found (no need to regenerate)","لا مشكلات قابلة للإصلاح (لا حاجة لإعادة التوليد)"],["Smaller, slower face/hand movement","حركات وجه/يد أصغر وأبطأ"],["Sharper focus, crisper edges","تركيز أحدّ وحواف أوضح"],["Stronger no-text / no-logo","تعزيز: بلا نص/شعار"],["No black frames, brighter","بلا إطارات سوداء، أكثر سطوعًا"],["Raise brightness","رفع السطوع"],["Keep moving, no freeze","حركة مستمرة بلا تجميد"],["Smooth, no sudden changes or cuts","سلس، بلا تغيرات مفاجئة أو قصّات"],["Make sure audio is included","التأكد من تضمين الصوت"],["Queued a QC-fix regeneration. Fixes: ","أُضيفت إعادة التوليد بإصلاحات QC إلى القائمة. الإصلاحات: "]],
+"hi":[["🛠 Regenerate with QC fixes","🛠 QC सुधारों के साथ फिर से बनाएं"],["Fix direction","सुधार की दिशा"],["New seed","नया सीड"],["Same seed","वही सीड"],["Seed","सीड"],["Queueing…","कतार में डाला जा रहा है…"],["Regeneration error: ","पुनः निर्माण त्रुटि: "],["No fixable issues found (no need to regenerate)","सुधार योग्य समस्या नहीं (फिर से बनाने की ज़रूरत नहीं)"],["Smaller, slower face/hand movement","चेहरे/हाथ की गति छोटी और धीमी"],["Sharper focus, crisper edges","तीखा फ़ोकस, स्पष्ट किनारे"],["Stronger no-text / no-logo","टेक्स्ट/लोगो नहीं — और मज़बूत"],["No black frames, brighter","काले फ़्रेम नहीं, ज़्यादा रोशनी"],["Raise brightness","चमक बढ़ाएं"],["Keep moving, no freeze","लगातार गति, फ़्रीज़ नहीं"],["Smooth, no sudden changes or cuts","सुचारु, अचानक बदलाव/कट नहीं"],["Make sure audio is included","ऑडियो ज़रूर शामिल करें"],["Queued a QC-fix regeneration. Fixes: ","QC सुधार पुनः निर्माण कतार में डाला गया। सुधार: "]]};
+for(const k in TRANS_QCFIX){TRANS[k]=(TRANS[k]||[]).concat(TRANS_QCFIX[k])}
+
+
+const TRANS_SHORT={"zh-CN":[["💾 Save","💾 保存"],["📂 Load","📂 读取"],["📄 Report","📄 报告"],["⬆ Run","⬆ 执行"],["◀ Prev","◀ 上一个"],["Next ▶","下一个 ▶"],["🆕 Latest ▶","🆕 最新 ▶"],["🛠 QC regenerate","🛠 QC 重新生成"],["🎙 Voice","🎙 语音"],["🔊 SFX","🔊 音效"]],
+"zh-TW":[["💾 Save","💾 儲存"],["📂 Load","📂 讀取"],["📄 Report","📄 報告"],["⬆ Run","⬆ 執行"],["◀ Prev","◀ 上一個"],["Next ▶","下一個 ▶"],["🆕 Latest ▶","🆕 最新 ▶"],["🛠 QC regenerate","🛠 QC 重新生成"],["🎙 Voice","🎙 語音"],["🔊 SFX","🔊 音效"]],
+"ko":[["💾 Save","💾 저장"],["📂 Load","📂 불러오기"],["📄 Report","📄 리포트"],["⬆ Run","⬆ 실행"],["◀ Prev","◀ 이전"],["Next ▶","다음 ▶"],["🆕 Latest ▶","🆕 최신 ▶"],["🛠 QC regenerate","🛠 QC 재생성"],["🎙 Voice","🎙 음성"],["🔊 SFX","🔊 효과음"]],
+"es":[["💾 Save","💾 Guardar"],["📂 Load","📂 Cargar"],["📄 Report","📄 Informe"],["⬆ Run","⬆ Ejecutar"],["◀ Prev","◀ Anterior"],["Next ▶","Siguiente ▶"],["🆕 Latest ▶","🆕 Último ▶"],["🛠 QC regenerate","🛠 Regenerar QC"],["🎙 Voice","🎙 Voz"],["🔊 SFX","🔊 Efectos"]],
+"fr":[["💾 Save","💾 Enregistrer"],["📂 Load","📂 Charger"],["📄 Report","📄 Rapport"],["⬆ Run","⬆ Lancer"],["◀ Prev","◀ Préc."],["Next ▶","Suivant ▶"],["🆕 Latest ▶","🆕 Dernier ▶"],["🛠 QC regenerate","🛠 Régénérer QC"],["🎙 Voice","🎙 Voix"],["🔊 SFX","🔊 Effets"]],
+"de":[["💾 Save","💾 Speichern"],["📂 Load","📂 Laden"],["📄 Report","📄 Bericht"],["⬆ Run","⬆ Start"],["◀ Prev","◀ Zurück"],["Next ▶","Weiter ▶"],["🆕 Latest ▶","🆕 Neueste ▶"],["🛠 QC regenerate","🛠 QC neu"],["🎙 Voice","🎙 Stimme"],["🔊 SFX","🔊 Effekte"]],
+"pt-BR":[["💾 Save","💾 Salvar"],["📂 Load","📂 Carregar"],["📄 Report","📄 Relatório"],["⬆ Run","⬆ Executar"],["◀ Prev","◀ Anterior"],["Next ▶","Próximo ▶"],["🆕 Latest ▶","🆕 Último ▶"],["🛠 QC regenerate","🛠 Regenerar QC"],["🎙 Voice","🎙 Voz"],["🔊 SFX","🔊 Efeitos"]],
+"ru":[["💾 Save","💾 Сохранить"],["📂 Load","📂 Загрузить"],["📄 Report","📄 Отчёт"],["⬆ Run","⬆ Запуск"],["◀ Prev","◀ Назад"],["Next ▶","Далее ▶"],["🆕 Latest ▶","🆕 Новый ▶"],["🛠 QC regenerate","🛠 QC заново"],["🎙 Voice","🎙 Голос"],["🔊 SFX","🔊 Эффекты"]],
+"ar":[["💾 Save","💾 حفظ"],["📂 Load","📂 تحميل"],["📄 Report","📄 تقرير"],["⬆ Run","⬆ تشغيل"],["◀ Prev","◀ السابق"],["Next ▶","التالي ▶"],["🆕 Latest ▶","🆕 الأحدث ▶"],["🛠 QC regenerate","🛠 إعادة QC"],["🎙 Voice","🎙 صوت"],["🔊 SFX","🔊 مؤثرات"]],
+"hi":[["💾 Save","💾 सेव"],["📂 Load","📂 लोड"],["📄 Report","📄 रिपोर्ट"],["⬆ Run","⬆ चलाएँ"],["◀ Prev","◀ पिछला"],["Next ▶","अगला ▶"],["🆕 Latest ▶","🆕 नवीनतम ▶"],["🛠 QC regenerate","🛠 QC फिर से"],["🎙 Voice","🎙 आवाज़"],["🔊 SFX","🔊 इफ़ेक्ट"]]};
+for(const k in TRANS_SHORT){TRANS[k]=(TRANS[k]||[]).concat(TRANS_SHORT[k])}
+const TRANS_VRAM={"zh-CN":[["VRAM (whole GPU)","VRAM（整个 GPU）"]],"zh-TW":[["VRAM (whole GPU)","VRAM（整個 GPU）"]],"ko":[["VRAM (whole GPU)","VRAM (GPU 전체)"]],"es":[["VRAM (whole GPU)","VRAM (GPU completa)"]],"fr":[["VRAM (whole GPU)","VRAM (GPU entier)"]],"de":[["VRAM (whole GPU)","VRAM (gesamte GPU)"]],"pt-BR":[["VRAM (whole GPU)","VRAM (GPU inteira)"]],"ru":[["VRAM (whole GPU)","VRAM (весь GPU)"]],"ar":[["VRAM (whole GPU)","VRAM (GPU بالكامل)"]],"hi":[["VRAM (whole GPU)","VRAM (पूरा GPU)"]]};
+for(const k in TRANS_VRAM){TRANS[k]=(TRANS[k]||[]).concat(TRANS_VRAM[k])}
 const TRANS_SORTED={};for(const k in TRANS)TRANS_SORTED[k]=[...TRANS[k]].sort((a,b)=>b[0].length-a[0].length);
 function localize(t){let x=String(t??"");
  EN_SORTED.forEach(([a,b])=>{x=x.split(a).join(b)});
@@ -2738,8 +4089,8 @@ function applyTone(){
  const es=document.getElementById("expandStatus");
  if(es&&es.textContent)es.textContent=LANG!=="ja"?localize(es.textContent):(mio?unplainify(es.textContent):plainify(es.textContent));
  document.querySelectorAll("body *:not(script):not(style)").forEach(el=>{
-  if(el.closest("#busyBanner,#themeNote,#expandStatus,#queueList,#myJobList,#framesNote,#genState,.sysdyn,#saveNote,#dirPicker,#cameraBox,#cinemaNote"))return;
-  el.childNodes.forEach(n=>{if(n.nodeType!==3)return;
+  if(el.closest("#busyBanner,#themeNote,#expandStatus,#queueList,#myJobList,#framesNote,.sysdyn,#saveNote,#dirPicker,#cameraBox,#cinemaNote"))return;
+  if(el.tagName!=="TEXTAREA")el.childNodes.forEach(n=>{if(n.nodeType!==3)return;
    if(!origText.has(n))origText.set(n,n.nodeValue);
    n.nodeValue=LANG!=="ja"?localize(origText.get(n)):(mio?origText.get(n):plainify(origText.get(n)));});
   if(el.placeholder!==undefined&&el.placeholder){
@@ -2775,6 +4126,7 @@ function applyLang(lang,save){
  applyTheme(document.body.dataset.theme||"mio",false);
  if(save)localStorage.setItem("telaLang",LANG);
  if(toneReady){pollStatus();pollMyJobs();updFrames();}
+ try{sbRender()}catch(e){}
 }
 document.querySelectorAll("#langBtns button").forEach(b=>
  b.addEventListener("click",()=>applyLang(b.dataset.langValue,true)));
@@ -2794,7 +4146,10 @@ async function cancelJob(id){
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
  const r=await fetch("/api/jobs/"+id+"?key="+encodeURIComponent($("key").value),{method:"DELETE"});
  const j=await r.json().catch(()=>({}));
- if(!r.ok)alert(toneText("取り消しエラー: "+(j.error||r.status)));
+ if(!r.ok){alert(toneText("取り消しエラー: "+(j.error||r.status)))}
+ else{myJobIds=myJobIds.filter(x=>x!==id);delete jobState[id];
+  monitorSeenDone.delete(id);delete qcCache[id];qcLoadingIds.delete(id);if(monitorJobId===id){monitorJobId=null;monitorPinned=false;monitorNewDone=false}
+  localStorage.setItem("telaMyJobs",JSON.stringify(myJobIds));}
  pollStatus();pollMyJobs();
 }
 function renderQueue(s){
@@ -2803,7 +4158,7 @@ function renderQueue(s){
  if(!s.job&&!q.length){panel.style.display="none";return}
  panel.style.display="block";
  let h="";
- if(s.job)h+=`<div class="qitem"><span class="qpos run">${esc(toneText("実行中"))}</span><span class="qprompt">${esc(s.job.prompt||"")}</span><span class="qmeta">${esc(toneText(s.job.stage||""))} ${s.job.percent}%・${s.job.seconds??"?"}${esc(toneText("秒"))}</span></div>`;
+ if(s.job)h+=`<div class="qitem"><span class="qpos run">${esc(toneText("実行中"))}</span><span class="qprompt">${esc(s.job.prompt||"")}</span><span class="qmeta">${esc(toneText(s.job.stage||""))} ${s.job.percent}%・${s.job.seconds??"?"}${esc(toneText("秒"))}</span><button class="qcancel" onclick="cancelJob('${s.job.id}')">${esc(toneText("🗑 削除"))}</button></div>`;
  q.forEach(it=>{h+=`<div class="qitem"><span class="qpos">${esc(toneText("待ち"))}${it.position}</span><span class="qprompt">${esc(it.prompt||"")}</span><span class="qmeta">${it.seconds??"?"}${esc(toneText("秒"))}・${esc(it.size||"")}</span><button class="qcancel" onclick="cancelJob('${it.id}')">${esc(toneText("取り消し"))}</button></div>`});
  $("queueList").innerHTML=h;
 }
@@ -2820,7 +4175,7 @@ async function pollStatus(){
    document.body.dataset.state="busy";
    b.className="busy";
    $("busyText").textContent=toneText("生成中だにゃん（"+s.sources.join("・")+"）"+(qc?`・キュー待ち${qc}件`:""));
-   $("busySub").textContent=toneText(s.job?`${s.job.stage||""} ${s.job.percent}%・経過${Math.floor(s.job.elapsed||0)}秒`:"キューに追加できるにゃん");
+   $("busySub").textContent=toneText(s.job?`${s.job.stage||""}・経過${Math.floor(s.job.elapsed||0)}秒`:"キューに追加できるにゃん");$("busyPct").textContent=s.job?Math.floor(s.job.percent||0)+"%":"";
    document.title=LANG!=="ja"?`🔴 ${toneText("生成中")}${qc?` · ${toneText("キュー")||"queue"} ${qc}`:""} — Tela Generation Console`
     :toneText(`🔴生成中${qc?`・待ち${qc}`:""} Tela Generation Console 🐱`).replace(" 🐱",isMioTheme()?" 🐱":"");setFav("🔴");
    $("go").textContent=toneText("➕ キューに追加する");
@@ -2828,13 +4183,13 @@ async function pollStatus(){
    document.body.dataset.state="converting";
    b.className="converting";
    $("busyText").textContent=toneText("プロンプト変換中だにゃん"+(qc?`・キュー待ち${qc}件`:""));
-   $("busySub").textContent=toneText("Ollamaが変換してるにゃん。キュー投入はできるにゃん");
+   $("busySub").textContent=toneText("Ollamaが変換してるにゃん。キュー投入はできるにゃん");$("busyPct").textContent="";
    document.title=LANG!=="ja"?`🟡 ${toneText("変換中")} — Tela Generation Console`:(isMioTheme()?"🟡変換中 Tela Generation Console 🐱":"🟡変換中 Tela Generation Console");setFav("🟡");
    $("go").textContent=toneText(qc?"➕ キューに追加する":"▶ 生成する");
   }else{
    document.body.dataset.state="idle";
    b.className="";
-   $("busyText").textContent=toneText("空いてるよ、生成できるにゃん"+(qc?`・キュー待ち${qc}件`:""));
+   $("busyText").textContent=toneText("生成できるにゃん"+(qc?`・キュー待ち${qc}件`:""));
    $("busySub").textContent="";
    document.title=LANG!=="ja"?"🟢 Tela Generation Console":(isMioTheme()?"🟢 Tela Generation Console 🐱":"🟢 Tela Generation Console");setFav("🟢");
    $("go").textContent=toneText(qc?"➕ キューに追加する":"▶ 生成する");
@@ -2863,8 +4218,17 @@ function drawGraph(cv,data,color){
  ctx.fillStyle=color;ctx.fill();
 }
 function pushHist(k,v){if(v==null||isNaN(v))return;sysHist[k].push(v);if(sysHist[k].length>60)sysHist[k].shift()}
+let gpuSel=localStorage.getItem("telaGpuDevice")||"";
 function renderSystem(s){
- const sys=s.system||{},g=sys.gpu,ram=sys.ram;
+ const sys=s.system||{},ram=sys.ram;
+ const gpus=sys.gpus&&sys.gpus.length?sys.gpus:(sys.gpu?[sys.gpu]:[]);
+ const g=gpus.find(x=>String(x.index)===String(gpuSel))||gpus[0]||sys.gpu;
+ const sel=$("gpuDevice");
+ if(sel&&gpus.length&&sel.options.length!==gpus.length+1){
+  sel.innerHTML='<option value="">'+esc(toneText("自動（0番）"))+"</option>"+
+   gpus.map(x=>`<option value="${x.index}">GPU ${x.index}: ${esc(x.name)}（${x.vram_total_gb}GB）</option>`).join("");
+  sel.value=gpuSel;
+ }
  pushHist("gpu",g?g.percent:null);pushHist("vram",g?g.vram_percent:null);
  pushHist("cpu",sys.cpu_percent);pushHist("ram",ram?ram.percent:null);
  drawGraph($("gpuGraph"),sysHist.gpu,"#ff2ea6");
@@ -2875,32 +4239,62 @@ function renderSystem(s){
  $("vramVal").innerHTML=g?`<b>${g.vram_used_gb}</b> / ${g.vram_total_gb} GB (${g.vram_percent}%)`:"—";
  $("cpuVal").innerHTML=sys.cpu_percent!=null?`<b>${sys.cpu_percent}%</b>`:"—";
  $("ramVal").innerHTML=ram?`<b>${ram.used_gb}</b> / ${ram.total_gb} GB (${ram.percent}%)`:"—";
- const box=$("genState"),qc=s.queue_count||0;
- if(s.busy){
-  box.className="busy";
-  $("genText").textContent=toneText("🔴 生成中だにゃん（"+s.sources.join("・")+"）");
-  $("genSub").textContent=toneText(s.job?`${s.job.stage||""}・経過${Math.floor(s.job.elapsed||0)}秒${qc?`・キュー待ち${qc}件`:""}`:(qc?`キュー待ち${qc}件`:""));
-  $("genPct").textContent=s.job?s.job.percent+"%":"";
- }else if(s.expanding){
-  box.className="converting";
-  $("genText").textContent=toneText("🟡 プロンプト変換中だにゃん");
-  $("genSub").textContent=toneText(qc?`キュー待ち${qc}件`:"Ollamaが変換してるにゃん");
-  $("genPct").textContent="";
- }else{
-  box.className="";
-  $("genText").textContent=toneText("🟢 空いてるよ、生成できるにゃん");
-  $("genSub").textContent=toneText(qc?`キュー待ち${qc}件`:"");
-  $("genPct").textContent="";
- }
 }
 toneReady=true;pollStatus();setInterval(pollStatus,2000);
+$("gpuDevice").value=gpuSel;
+$("gpuDevice").onchange=e=>{gpuSel=e.target.value;
+ localStorage.setItem("telaGpuDevice",gpuSel);
+ sysHist.gpu.length=0;sysHist.vram.length=0;pollStatus()};
+const fmtGB=b=>(b/1e9).toFixed(1)+"GB";
+async function pollModelFiles(){
+ try{
+  const j=await (await fetch("/api/model-files")).json();
+  const dl=j.download||{};
+  $("modelFiles").innerHTML=(j.files||[]).map(f=>
+   `${f.ok?"✅":"⬜"} ${esc(toneText(f.label))}（${fmtGB(f.size)}）`).join("<br>")+
+   (j.all_ok?"<br>"+esc(toneText("モデルは全部揃ってるにゃん")):
+    "<br>"+esc(toneText("不足"))+" "+fmtGB(j.missing_bytes));
+  $("modelDl").style.display=(!j.all_ok&&!dl.running)?"":"none";
+  $("modelDl").textContent=toneText("⬇ 不足モデルをダウンロード")+
+   (j.all_ok?"":"（"+fmtGB(j.missing_bytes)+"）");
+  $("modelDlCancel").style.display=dl.running?"":"none";
+  if(dl.running){
+   const pct=dl.total_bytes?Math.round((dl.done_bytes+dl.file_done)/dl.total_bytes*100):0;
+   $("modelDlStatus").textContent=toneText("ダウンロード中")+" "+pct+"% "+
+    (dl.file||"")+" "+fmtGB(dl.file_done)+"/"+fmtGB(dl.file_total)+
+    (dl.speed_bps?" ・ "+(dl.speed_bps/1e6).toFixed(0)+"MB/s":"");
+  }else if(dl.error){
+   $("modelDlStatus").textContent=toneText("ダウンロード失敗: ")+dl.error;
+  }else if(dl.finished==="done"){
+   $("modelDlStatus").textContent=toneText("ダウンロード完了にゃん🐾");
+  }else $("modelDlStatus").textContent="";
+  if(dl.running)setTimeout(pollModelFiles,2000);
+ }catch(e){}
+}
+$("modelDl").onclick=async()=>{
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ localStorage.setItem("telaKey",$("key").value);
+ const r=await fetch("/api/model-files/download",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({key:$("key").value})});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)return alert(toneText("投入エラー: ")+(j.error||r.status));
+ pollModelFiles();
+};
+$("modelDlCancel").onclick=async()=>{
+ await fetch("/api/model-files/cancel",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({key:$("key").value})});
+ setTimeout(pollModelFiles,1000);
+};
+pollModelFiles();
 const showOne=(input,img)=>{input.onchange=e=>{const f=e.target.files[0];if(f){img.src=URL.createObjectURL(f);img.style.display="block"}}};
 showOne($("img"),$("preview"));showOne($("last"),$("previewLast"));
 $("mode").onchange=e=>{$("v2vBox").style.display=e.target.value==="v2v"?"block":"none"};
 $("v2vRefs").onchange=e=>{
 const files=[...e.target.files].slice(0,8);
 $("v2vThumbs").innerHTML="";files.forEach(f=>{const i=document.createElement("img");i.src=URL.createObjectURL(f);$("v2vThumbs").appendChild(i)});
-$("charDescs").innerHTML=files.map((f,i)=>`<label>${i+2}${esc(toneText("番目のキャラ説明（元動画の誰と置き換えるか）"))}</label><input id="charDesc${i+1}" placeholder="${esc(toneText("例: the "))}${i===0?"man on the left":"woman on the right"}...">`).join("");
+$("charDescs").innerHTML=files.map((f,i)=>`<label>${i+2}${esc(toneText("番目のキャラ説明"))}</label><input id="charDesc${i+1}" placeholder="${esc(toneText("例: the "))}${i===0?"man on the left":"woman on the right"}...">`).join("");
 };
 $("refs").onchange=e=>{$("refThumbs").innerHTML="";[...e.target.files].slice(0,8).forEach(f=>{const i=document.createElement("img");i.src=URL.createObjectURL(f);$("refThumbs").appendChild(i)})};
 const updFrames=()=>{const s=Math.max(1,Math.min(30,parseFloat($("seconds").value)||5.2));$("framesNote").textContent=toneText(`= ${Math.round(s*24)}フレーム（24fps）`)};
@@ -3372,7 +4766,7 @@ function renderEffectTiming(){
   });
  });
  $("effectTiming").innerHTML=rows.length
-  ?`<div class="camcat"><h3>${ja?"効果の時間指定（空欄=全編）":"Effect timing (blank = throughout)"}</h3>${rows.join("")}</div>`:"";
+  ?`<div class="camcat"><h3>${ja?"効果の時間（空欄=全編）":"Effect timing"}</h3>${rows.join("")}</div>`:"";
  document.querySelectorAll("#effectTiming .effrow").forEach(row=>{
   const upd=()=>{
    const cat=row.dataset.effcat, term=row.dataset.effterm;
@@ -3440,7 +4834,7 @@ $("expand").onclick=async()=>{
     seconds:parseFloat($("seconds").value)||5.2,size:$("size").value,
     has_first:!!$("img").files[0],has_last:!!$("last").files[0],
     ref_count:Math.min(8,$("refs").files.length),
-    voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked,camera:cameraSelection(),camera_enabled:cinemaMode})});
+    voice_audio:$("voiceAudio").checked||dlgPayload().length>0,sfx_audio:$("sfxAudio").checked,camera:cameraSelection(),camera_enabled:cinemaMode,dialogue:dlgPayload()})});
   const j=await r.json();
   if(!r.ok)throw new Error(j.error||r.status);
   $("prompt").value=j.prompt;
@@ -3457,14 +4851,105 @@ if(localStorage.getItem("telaBootId")!==BOOT_ID){
 }
 let pastExpanded=false;
 let monitorJobId=null,monitorSeenDone=new Set(),monitorInitDone=false;
-function selectMonitor(id){monitorJobId=id;renderMonitor();pollMyJobs()}
+// v49: manual browsing pins the monitor so a queued job finishing does not
+// steal the preview (and its QC) away; QC results are cached per job.
+let monitorPinned=false,monitorNewDone=false;
+let qcJobId=null,qcData=null,qcLoading=false;
+const qcCache={},qcLoadingIds=new Set();
+async function runQC(force){
+ const id=monitorJobId;if(!id)return;
+ if(!force&&qcCache[id]){qcJobId=id;qcData=qcCache[id];qcLoading=false;renderQC();return}
+ if(qcLoadingIds.has(id)){qcJobId=id;qcData=null;qcLoading=true;renderQC();return}
+ qcLoadingIds.add(id);qcJobId=id;qcData=null;qcLoading=true;renderQC();
+ let data;
+ try{
+  const r=await fetch("/api/jobs/"+id+"/qc?"+(force?"force=1&":"")+"key="+encodeURIComponent($("key").value));
+  data=await r.json();
+ }catch(e){data={error:String(e)}}
+ qcLoadingIds.delete(id);
+ if(data&&!data.error)qcCache[id]=data;
+ if(monitorJobId===id){qcJobId=id;qcData=data;qcLoading=false;renderQC()}
+}
+let qcSeedMode="same",qcRegenBusy=false; // v55 default same seed
+const QC_FIX_LABELS={skin_jump:"顔・手の動きを小さくゆっくりに",blur_drop:"シャープで輪郭くっきり",hf_spike:"文字・ロゴなしを強化",black:"黒フレームなし・明るく",dark:"明るさを上げる",freeze:"止まらず動き続ける",jump:"急変・カットなしで滑らかに",no_audio:"音声をしっかり入れる"};
+function qcFixKinds(){
+ const kinds=[];(qcData&&qcData.issues||[]).forEach(i=>{if(QC_FIX_LABELS[i.kind]&&!kinds.includes(i.kind))kinds.push(i.kind)});
+ const s=monitorJobId?jobState[monitorJobId]:null;
+ if(qcData&&qcData.meta&&!qcData.meta.has_audio&&s&&(s.voice_audio||s.sfx_audio)&&!kinds.includes("no_audio"))kinds.push("no_audio");
+ return kinds;
+}
+async function qcRegenerate(){
+ const id=monitorJobId;if(!id||qcRegenBusy)return;
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ qcRegenBusy=true;renderQC();
+ try{
+  const r=await fetch("/api/jobs/"+id+"/qc-regenerate",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,seed_mode:qcSeedMode})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  myJobIds=[j.id,...myJobIds.filter(x=>x!==j.id)].slice(0,20);
+  localStorage.setItem("telaMyJobs",JSON.stringify(myJobIds));
+  $("expandStatus").textContent=toneText("QC指摘で再生成をキューに入れたにゃん🐾 修正方向: "+((j.fixes||[]).join("、")||"なし")+"／seed "+j.seed);
+ }catch(e){alert(toneText("再生成エラー: "+e.message))}
+ qcRegenBusy=false;renderQC();pollStatus();pollMyJobs();
+}
+function qcSeek(t){const v=$("monitorVideo");if(v){v.currentTime=t;v.play().catch(()=>{})}}
+function renderQC(){
+ const el=$("qcPanel");if(!el)return;
+ const s=monitorJobId?jobState[monitorJobId]:null;
+ if(!s||s.status!=="done"||s.out_ext===".png"){el.className="qcpanel";el.innerHTML="";return}
+ el.className="qcpanel show";
+ if(qcLoadingIds.has(monitorJobId)||qcJobId!==monitorJobId){
+  el.innerHTML=`<div class="qchead"><b>🔍 ${esc(toneText("自動QC"))}</b><span class="qcmeta">${esc(toneText("解析中だにゃん…"))}</span></div>`;return;
+ }
+ if(!qcData||qcData.error){
+  el.innerHTML=`<div class="qchead"><b>🔍 ${esc(toneText("自動QC"))}</b><span class="qcmeta">${esc(toneText("QCを実行できなかったにゃん"))}</span><button class="qcbtn" onclick="runQC(true)">${esc(toneText("再実行"))}</button></div>`;return;
+ }
+ const m=qcData.meta||{};
+ const issues=(qcData.issues||[]).map(i=>`<div class="sev${i.severity}">⚠ ${i.t}s${i.t_end>i.t?"–"+i.t_end+"s":""} ${esc(toneText(i.label))} <span style="opacity:.75">${esc(i.detail||"")}</span></div>`).join("");
+ const picks=(qcData.picks||[]).map(pk=>`<button class="qcpick" onclick="qcSeek(${pk.t})" title="${esc(toneText("ここから再生するにゃん"))}"><img src="/api/jobs/${monitorJobId}/qc-frame?t=${pk.t}&key=${encodeURIComponent($("key").value)}" alt=""><span>${pk.t}s ${esc(toneText(pk.label))}</span></button>`).join("");
+ el.innerHTML=`<div class="qchead"><b>🔍 ${esc(toneText("自動QC"))}</b>
+  <span class="qcscore">${qcData.grade} ${qcData.score}<small>/100</small></span>
+  <span class="qcmeta">${m.duration??"?"}${esc(toneText("秒"))}・${m.width??"?"}×${m.height??"?"}・${m.fps??"?"}fps・${esc(toneText(m.has_audio?"音声あり":"音声なし"))}<br>${esc(toneText("候補検出だにゃん。崩れの断定ではなく目視確認の入口だにゃん"))}</span>
+  <button class="qcbtn" onclick="runQC(true)">${esc(toneText("再実行"))}</button></div>
+  <div class="qcissues">${issues||esc(toneText("✅ 怪しい区間は検出されなかったにゃん"))}</div>
+  ${picks?`<div class="qcpicks">${picks}</div>`:""}
+  ${(()=>{const kinds=qcFixKinds();if(!kinds.length)return `<div class="qcfix"><span>${esc(toneText("修正方向の指摘はないにゃん（再生成は不要だにゃん）"))}</span></div>`;
+   return `<div class="qcfix"><span><b>${esc(toneText("修正方向"))}:</b> ${kinds.map(k=>esc(toneText(QC_FIX_LABELS[k]))).join("、")}</span>
+   <select onchange="qcSeedMode=this.value" title="${esc(toneText("シード"))}">
+    <option value="new"${qcSeedMode==="new"?" selected":""}>${esc(toneText("新しいシード"))}</option>
+    <option value="same"${qcSeedMode==="same"?" selected":""}>${esc(toneText("同じシード"))}</option></select>
+   <button class="qcbtn" ${qcRegenBusy?"disabled":""} onclick="qcRegenerate()">${esc(toneText(qcRegenBusy?"投入中…":"🛠 QCで再生成"))}</button></div>`})()}`;
+}
+function doneJobIds(){return myJobIds.filter(id=>jobState[id]&&jobState[id].status==="done")}
+function selectMonitor(id){monitorJobId=id;monitorPinned=true;
+ monitorNewDone=doneJobIds()[0]!==id&&monitorNewDone;renderMonitor();pollMyJobs()}
+function monitorStep(dir){ // dir -1 = newer (left), +1 = older (right) in newest-first list
+ const ids=doneJobIds();const i=ids.indexOf(monitorJobId);if(i<0)return;
+ const j=i+dir;if(j<0||j>=ids.length)return;
+ monitorJobId=ids[j];monitorPinned=true;
+ if(j===0)monitorNewDone=false;
+ renderMonitor();pollMyJobs();
+}
+function monitorLatest(){const ids=doneJobIds();if(!ids.length)return;
+ monitorJobId=ids[0];monitorPinned=false;monitorNewDone=false;renderMonitor();pollMyJobs()}
+function renderMonitorNav(){
+ const nav=$("monitorNav");if(!nav)return;
+ const ids=doneJobIds();const i=ids.indexOf(monitorJobId);
+ if(i<0||!ids.length){nav.className="monitor-nav";nav.innerHTML="";return}
+ nav.className="monitor-nav show";
+ nav.innerHTML=
+  `<button ${i>=ids.length-1?"disabled":""} onclick="monitorStep(1)" title="${esc(toneText("◀ 前"))}">${esc(toneText("◀ 前"))}</button>`+
+  `<span class="mnav-count">${i+1} / ${ids.length}</span>`+
+  `<button ${i<=0?"disabled":""} onclick="monitorStep(-1)" title="${esc(toneText("次 ▶"))}">${esc(toneText("次 ▶"))}</button>`+
+  (monitorNewDone&&i>0?`<button class="mnav-new" onclick="monitorLatest()">${esc(toneText("🆕 最新 ▶"))}</button>`:"");
+}
 function renderMonitor(){
  const body=$("monitorBody"),vid=$("monitorVideo"),img=$("monitorImg"),ph=$("monitorPlaceholder"),cap=$("monitorCap");
  if(!body)return;
  const s=monitorJobId?jobState[monitorJobId]:null;
  if(!s||s.status!=="done"){
   body.classList.remove("has-media");vid.style.display="none";img.style.display="none";
-  ph.style.display="";cap.className="monitor-cap";cap.innerHTML="";return;
+  ph.style.display="";cap.className="monitor-cap";cap.innerHTML="";renderMonitorNav();renderQC();return;
  }
  const u="/api/jobs/"+monitorJobId+"/download?key="+encodeURIComponent($("key").value);
  body.classList.add("has-media");ph.style.display="none";
@@ -3477,7 +4962,9 @@ function renderMonitor(){
  }
  const latest=myJobIds.find(id=>jobState[id]&&jobState[id].status==="done");
  cap.className="monitor-cap show";
- cap.innerHTML=`${esc(toneText(monitorJobId===latest?"最新完成を表示中だにゃん":"選択したジョブを表示中だにゃん"))} ${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")} <a href="${u}">${esc(toneText(s.out_ext===".png"?"⬇ 画像をダウンロード":"⬇ 動画をダウンロード"))}</a>${s.saved_path?`<br>💾 ${esc(s.saved_path)}`:""}`;
+ cap.innerHTML=`${esc(toneText(monitorJobId===latest?"最新完成を表示中だにゃん":"選択したジョブを表示中だにゃん"))} ${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")} <a href="${u}">${esc(toneText(s.out_ext===".png"?"⬇ 画像をダウンロード":"⬇ 動画をダウンロード"))}</a>${monitorNewDone&&monitorJobId!==latest?`<br>🆕 ${esc(toneText("新しい完成があるにゃん（QCは保持中）"))}`:""}${s.saved_path?`<br>💾 ${esc(s.saved_path)}`:""}`;
+ renderMonitorNav();
+ if(s.out_ext!==".png")runQC(false);else renderQC();
 }
 function updateMonitor(){
  const doneIds=myJobIds.filter(id=>jobState[id]&&jobState[id].status==="done");
@@ -3487,8 +4974,12 @@ function updateMonitor(){
  }else{
   const fresh=doneIds.find(id=>!monitorSeenDone.has(id));
   doneIds.forEach(id=>monitorSeenDone.add(id));
-  if(fresh)monitorJobId=fresh;
-  if(monitorJobId&&!doneIds.includes(monitorJobId))monitorJobId=doneIds[0]||null;
+  if(fresh){
+   if(monitorPinned&&monitorJobId&&doneIds.includes(monitorJobId)){
+    monitorNewDone=true; // keep current preview + QC; nav offers jump to newest
+   }else{monitorJobId=fresh;monitorNewDone=false}
+  }
+  if(monitorJobId&&!doneIds.includes(monitorJobId)){monitorJobId=doneIds[0]||null;monitorPinned=false;monitorNewDone=false}
  }
  renderMonitor();
 }
@@ -3503,7 +4994,9 @@ function jobCard(id,s){
    <div class="qprompt" style="white-space:normal">${esc(s.prompt||"")}</div>
    ${s.error?`<div style="color:#ff9d94">${esc(toneText(s.error))}</div>`:""}
    <div class="barwrap"><div class="jbar" style="width:${s.percent||0}%"></div></div>
-   ${s.status==="queued"?`<button class="qcancel" style="margin-top:10px" onclick="cancelJob('${id}')">${esc(toneText("この待ちジョブを取り消す"))}</button>`:""}
+   ${s.status==="queued"?`<button class="qcancel" style="margin-top:10px" onclick="cancelJob('${id}')">${esc(toneText("取り消し"))}</button>`:""}
+   ${s.status==="running"?`<button class="qcancel" style="margin-top:10px" onclick="cancelJob('${id}')">${esc(toneText("🗑 削除"))}</button>`:""}
+   ${["done","error","cancelled"].includes(s.status)?`<button class="qcancel" style="margin-top:10px" onclick="cancelJob('${id}')">${esc(toneText("🗑 削除"))}</button>`:""}
    ${s.status==="done"?(s.out_ext===".png"
      ?`<img class="outimg" src="${u}"><a class="dl" href="${u}">${esc(toneText("⬇ 画像をダウンロード"))}</a>`
      :`<video controls src="${u}"></video><a class="dl" href="${u}">${esc(toneText("⬇ 動画をダウンロード"))}</a>`)
@@ -3560,16 +5053,29 @@ if($("mode").value==="v2v"&&!$("v2vRefs").files.length)return alert(toneText("2�
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
  localStorage.setItem("telaKey",$("key").value);
  const fd=new FormData();
- if($("img").files[0])fd.append("image",$("img").files[0]);
- if($("last").files[0])fd.append("last_frame",$("last").files[0]);
+ const sbOn=$("storyboardMode").checked;
+ const sbImages=sbOn?sbCuts.filter(c=>c.file).map(c=>c.file):[];
+ const inFile=$("img").files[0]||loadedFiles.img||sbImages[0];
+ const outFile=$("last").files[0]||loadedFiles.last;
+ if(inFile)fd.append("image",inFile);
+ if(outFile)fd.append("last_frame",outFile);
  if($("mode").value==="v2v"){
 fd.append("guide_video",$("guide").files[0]);
 [...$("v2vRefs").files].slice(0,8).forEach((f,i)=>{fd.append("refs",f);
 fd.append("char_desc_"+(i+1),($("charDesc"+(i+1))||{}).value||"")});
 fd.append("keep_audio",$("keepAudio").checked?"1":"0");
 }else{
-[...$("refs").files].slice(0,8).forEach(f=>fd.append("refs",f));
+ const baseRefs=$("refs").files.length?[...$("refs").files]:loadedFiles.refs;
+ [...baseRefs,...sbImages].slice(0,8).forEach(f=>fd.append("refs",f));
 }
+fd.append("project_id",currentProjectId||"");
+fd.append("idea",$("idea").value);
+fd.append("ollama_model",$("model").value);
+fd.append("gpu_device",$("gpuDevice").value);
+fd.append("storyboard_enabled",sbOn?"1":"0");
+fd.append("storyboard",JSON.stringify(sbOn?sbPayload():[]));
+fd.append("dialogue",JSON.stringify(dlgPayload()));
+syncVoiceForDialogue();
 fd.append("voice_audio",$("voiceAudio").checked?"1":"0");
 fd.append("sfx_audio",$("sfxAudio").checked?"1":"0");
 fd.append("camera",JSON.stringify(cameraSelection()));
@@ -3597,6 +5103,7 @@ async function submitUpscale(extra){
  localStorage.setItem("telaKey",$("key").value);
  const fd=new FormData();
  fd.append("mode","upscale");fd.append("key",$("key").value);
+ fd.append("gpu_device",$("gpuDevice").value);
  fd.append("upscale_scale",$("upScale").value);
  fd.append("save_dir",$("saveDir").value.trim());
  if(extra.file)fd.append("upscale_file",extra.file);
@@ -3618,6 +5125,242 @@ $("upGo").onclick=()=>{
  submitUpscale({file:$("upFile").files[0]});
 };
 function upscaleFrom(id){submitUpscale({from:id})}
+
+
+/* ===== v38 storyboard + project save/report ===== */
+function sbNewCut(){return{desc:"",line:"",speaker:"",voice:"",dialogue_start:"",dur:"",file:null,url:""}}
+let sbCuts=[sbNewCut(),sbNewCut(),sbNewCut()];
+/* ===== v43 dialogue lines ===== */
+function dlgNewLine(){return{speaker:"",voice:"",start:"",text:""}}
+let dlgLines=[dlgNewLine()];
+function dlgPayload(){
+ return dlgLines.filter(d=>d.text.trim()).map(d=>({speaker:d.speaker.trim(),
+  voice:d.voice.trim(),start:d.start===""?null:Number(d.start),text:d.text.trim()}));
+}
+function syncVoiceForDialogue(){
+ const has=dlgLines.some(d=>d.text.trim())||sbCuts.some(c=>(c.line||"").trim());
+ if(has)$("voiceAudio").checked=true;
+}
+function dlgRender(){
+ const box=$("dlgLines");if(!box)return;box.innerHTML="";
+ dlgLines.forEach((d,i)=>{
+  const row=document.createElement("div");
+  row.innerHTML=`<div class="dlgrow">
+   <label>${esc(toneText("話者"))}<input type="text" class="dlgSpeaker" data-i="${i}" value="${esc(d.speaker)}" placeholder="${esc(toneText("例：young woman"))}"></label>
+   <label>${esc(toneText("声の説明"))}<input type="text" class="dlgVoice" data-i="${i}" value="${esc(d.voice)}" placeholder="${esc(toneText("例：a bright, energetic voice"))}"></label>
+   <label>${esc(toneText("開始秒"))}<input type="number" class="dlgStart" data-i="${i}" min="0" max="30" step="0.1" value="${esc(d.start)}" placeholder="${esc(toneText("空欄=自動"))}"></label></div>
+   <div class="dlgtext-wrap" style="margin-top:6px"><label>${esc(toneText("セリフ"))}</label>
+   <textarea class="dlgtext" data-i="${i}" placeholder="${esc(toneText("例：変身！"))}">${esc(d.text)}</textarea></div>
+   ${dlgLines.length>1?`<button type="button" class="dlgdel" data-i="${i}">${esc(toneText("セリフ削除"))}</button>`:""}`;
+  box.appendChild(row);
+ });
+ box.querySelectorAll(".dlgSpeaker").forEach(el=>el.oninput=()=>{dlgLines[+el.dataset.i].speaker=el.value});
+ box.querySelectorAll(".dlgVoice").forEach(el=>el.oninput=()=>{dlgLines[+el.dataset.i].voice=el.value});
+ box.querySelectorAll(".dlgStart").forEach(el=>el.oninput=()=>{dlgLines[+el.dataset.i].start=el.value});
+ box.querySelectorAll(".dlgtext").forEach(el=>el.oninput=()=>{dlgLines[+el.dataset.i].text=el.value;syncVoiceForDialogue()});
+ box.querySelectorAll(".dlgdel").forEach(el=>el.onclick=()=>{dlgLines.splice(+el.dataset.i,1);
+  if(!dlgLines.length)dlgLines=[dlgNewLine()];dlgRender()});
+}
+$("dlgAdd").onclick=()=>{if(dlgLines.length>=12)return alert(toneText("セリフは最大12行だにゃん"));
+ dlgLines.push(dlgNewLine());dlgRender()};
+dlgRender();
+document.querySelectorAll("#langBtns button,#themeBtns button").forEach(b=>
+ b.addEventListener("click",()=>setTimeout(()=>{dlgRender();try{sbRender()}catch(e){}},0)));
+let currentProjectId=null;
+let loadedFiles={img:null,last:null,refs:[]};
+function sbRender(){
+ const box=$("sbCuts");box.innerHTML="";
+ sbCuts.forEach((c,i)=>{
+  const row=document.createElement("div");row.className="sbcut";
+  row.innerHTML=`<div class="sbdrop" data-i="${i}"><span class="sbno">CUT ${i+1}</span>${c.url?`<img src="${c.url}" alt="">`:`<span class="sbhint">🖼 ここへ画像を<br>ドラッグ＆ドロップ<br>（クリックで選択）</span>`}</div>
+   <div><textarea class="sbdesc" data-i="${i}" placeholder="${esc(toneText("簡単な説明"))}">${esc(c.desc)}</textarea>
+    <div class="sbdlg">
+     <label>${esc(toneText("話者"))}<input type="text" class="sbSpeaker" data-i="${i}" value="${esc(c.speaker||"")}" placeholder="${esc(toneText("例：young woman"))}"></label>
+     <label>${esc(toneText("声の説明"))}<input type="text" class="sbVoice" data-i="${i}" value="${esc(c.voice||"")}" placeholder="${esc(toneText("例：a bright, energetic voice"))}"></label>
+     <label>${esc(toneText("開始秒"))}<input type="number" class="sbDlgStart" data-i="${i}" min="0" max="30" step="0.1" value="${esc(c.dialogue_start??"")}" placeholder="${esc(toneText("空欄=開始"))}"></label></div>
+    <textarea class="sbline" data-i="${i}" placeholder="${esc(toneText("💬 セリフ（任意）"))}">${esc(c.line||"")}</textarea>
+    <div class="sbrow"><label style="margin:0;font-weight:400">秒数 <input type="number" class="sbdur" data-i="${i}" min="0.5" max="30" step="0.5" value="${esc(c.dur)}" placeholder="自動"></label>
+    <button type="button" class="sbup" data-i="${i}">↑</button><button type="button" class="sbdown" data-i="${i}">↓</button>
+    <button type="button" class="sbdel" data-i="${i}">カット削除</button>
+    ${c.file?`<button type="button" class="sbimgdel" data-i="${i}">画像を外す</button>`:""}</div></div>`;
+  box.appendChild(row);
+ });
+ box.querySelectorAll(".sbdesc").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].desc=el.value});
+ box.querySelectorAll(".sbline").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].line=el.value;syncVoiceForDialogue()});
+ box.querySelectorAll(".sbSpeaker").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].speaker=el.value});
+ box.querySelectorAll(".sbVoice").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].voice=el.value});
+ box.querySelectorAll(".sbDlgStart").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].dialogue_start=el.value});
+ box.querySelectorAll(".sbdur").forEach(el=>el.oninput=()=>{sbCuts[+el.dataset.i].dur=el.value});
+ box.querySelectorAll(".sbup").forEach(el=>el.onclick=()=>{const i=+el.dataset.i;if(i>0){[sbCuts[i-1],sbCuts[i]]=[sbCuts[i],sbCuts[i-1]];sbRender()}});
+ box.querySelectorAll(".sbdown").forEach(el=>el.onclick=()=>{const i=+el.dataset.i;if(i<sbCuts.length-1){[sbCuts[i+1],sbCuts[i]]=[sbCuts[i],sbCuts[i+1]];sbRender()}});
+ box.querySelectorAll(".sbdel").forEach(el=>el.onclick=()=>{sbCuts.splice(+el.dataset.i,1);if(!sbCuts.length)sbCuts=[sbNewCut()];sbRender()});
+ box.querySelectorAll(".sbimgdel").forEach(el=>el.onclick=()=>{const c=sbCuts[+el.dataset.i];c.file=null;c.url="";sbRender()});
+ box.querySelectorAll(".sbdrop").forEach(el=>{
+  const i=+el.dataset.i;
+  el.onclick=()=>{const inp=document.createElement("input");inp.type="file";inp.accept="image/*";
+   inp.onchange=()=>{if(inp.files[0])sbSetImage(i,inp.files[0])};inp.click()};
+  el.ondragover=e=>{e.preventDefault();el.classList.add("over")};
+  el.ondragleave=()=>el.classList.remove("over");
+  el.ondrop=e=>{e.preventDefault();el.classList.remove("over");
+   const f=[...e.dataTransfer.files].find(f=>f.type.startsWith("image/"));
+   if(f)sbSetImage(i,f);else $("sbStatus").textContent=toneText("画像ファイルをドロップしてにゃん")};
+ });
+}
+function sbSetImage(i,f){
+ if(f.size>30*1024*1024)return alert(toneText("画像は1枚30MBまでだにゃん"));
+ sbCuts[i].file=f;sbCuts[i].url=URL.createObjectURL(f);sbRender();
+}
+function sbPayload(){
+ return sbCuts.filter(c=>c.desc.trim()||(c.line||"").trim()||c.file)
+  .map(c=>({desc:c.desc.trim(),line:(c.line||"").trim(),dialogue:(c.line||"").trim(),
+   speaker:(c.speaker||"").trim(),voice:(c.voice||"").trim(),
+   dialogue_start:(c.dialogue_start===""||c.dialogue_start==null)?null:Number(c.dialogue_start),
+   dur:c.dur===""?null:Number(c.dur),has_image:!!c.file}));
+}
+$("storyboardMode").checked=localStorage.getItem("telaStoryboard")==="1";
+$("storyboardBox").style.display=$("storyboardMode").checked?"block":"none";
+$("storyboardMode").addEventListener("change",()=>{
+ localStorage.setItem("telaStoryboard",$("storyboardMode").checked?"1":"0");
+ $("storyboardBox").style.display=$("storyboardMode").checked?"block":"none";});
+$("sbAdd").onclick=()=>{if(sbCuts.length>=12)return alert(toneText("絵コンテは最大12カットだにゃん"));
+ sbCuts.push(sbNewCut());sbRender()};
+sbRender();
+async function sbPromptize(){
+ const cuts=sbPayload();
+ if(!cuts.length||!cuts.some(c=>c.desc||c.line))return alert(toneText("絵コンテの説明を1カット以上入れてにゃん")),false;
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん")),false;
+ localStorage.setItem("telaKey",$("key").value);
+ $("sbPromptize").disabled=true;$("sbStatus").textContent=toneText("プロンプトへ変換中…");
+ try{
+  const r=await fetch("/api/storyboard-prompt",{method:"POST",headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,cuts,seconds:parseFloat($("seconds").value)||5.2,
+    size:$("size").value,model:$("model").value,camera:cameraSelection(),
+    camera_enabled:cinemaMode,voice_audio:$("voiceAudio").checked||dlgPayload().length>0||cuts.some(c=>c.line),
+    sfx_audio:$("sfxAudio").checked,use_ollama:$("sbUseOllama").checked,dialogue:dlgPayload(),
+    has_first:!!($("img").files[0]||loadedFiles.img||sbCuts.some(c=>c.file)),
+    has_last:!!($("last").files[0]||loadedFiles.last),
+    ref_count:Math.min(8,($("refs").files.length||loadedFiles.refs.length)+sbCuts.filter(c=>c.file).length)})});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  $("prompt").value=j.prompt;
+  $("sbStatus").textContent=toneText("プロンプトへ変換しました（"+(j.note||"")+"）。内容を確認して「▶ 生成する」を押してにゃん🐾");
+  return true;
+ }catch(e){$("sbStatus").textContent=toneText("プロンプトへ変換できませんでした: "+e.message);return false}
+ finally{$("sbPromptize").disabled=false}
+}
+$("sbPromptize").onclick=sbPromptize;
+
+function collectState(){
+ return {id:currentProjectId,name:$("projName").value.trim()||"無題プロジェクト",
+  mode:$("mode").value,idea:$("idea").value,prompt:$("prompt").value,
+  size:$("size").value,seconds:parseFloat($("seconds").value)||5.2,
+  seed:parseInt($("seed").value)||42,voice_audio:$("voiceAudio").checked,
+  sfx_audio:$("sfxAudio").checked,cinema_mode:cinemaMode,camera:cameraSelection(),
+  ollama_model:$("model").value,save_dir:$("saveDir").value.trim(),
+  storyboard:{enabled:$("storyboardMode").checked,cuts:sbPayload()},
+  dialogue:dlgPayload(),gpu_device:$("gpuDevice").value};
+}
+async function projRefresh(){
+ if(!$("key").value)return;
+ try{
+  const r=await fetch("/api/projects?key="+encodeURIComponent($("key").value));
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  const sel=$("projList"),cur=currentProjectId||sel.value;
+  sel.innerHTML='<option value="">保存済みプロジェクトを選ぶにゃん</option>'+
+   (j.projects||[]).map(p=>`<option value="${p.id}">${esc(p.name)}（結果${p.results}件）</option>`).join("");
+  if(cur)sel.value=cur;
+ }catch(e){$("projStatus").textContent=toneText("一覧取得エラー: "+e.message)}
+}
+$("projRefresh").onclick=projRefresh;
+$("projSave").onclick=async()=>{
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ localStorage.setItem("telaKey",$("key").value);
+ const fd=new FormData();fd.append("key",$("key").value);
+ fd.append("project",JSON.stringify(collectState()));
+ const inF=$("img").files[0]||loadedFiles.img||(sbCuts.find(c=>c.file)||{}).file;
+ const outF=$("last").files[0]||loadedFiles.last;
+ if(inF)fd.append("asset_in",inF);
+ if(outF)fd.append("asset_out",outF);
+ const refs=($("refs").files.length?[...$("refs").files]:loadedFiles.refs).slice(0,8);
+ refs.forEach((f,i)=>fd.append("asset_ref_"+(i+1),f));
+ sbCuts.filter(c=>c.desc.trim()||(c.line||"").trim()||c.file).forEach((c,i)=>{if(c.file)fd.append("asset_sb_"+(i+1),c.file)});
+ $("projSave").disabled=true;
+ try{
+  const r=await fetch("/api/projects",{method:"POST",body:fd});
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  currentProjectId=j.id;
+  $("projStatus").textContent=toneText("プロジェクトを保存したにゃん🐾 レポートも更新済みだにゃん");
+  await projRefresh();$("projList").value=j.id;
+ }catch(e){$("projStatus").textContent=toneText("保存エラー: "+e.message)}
+ $("projSave").disabled=false;
+};
+async function fetchAsset(pid,name){
+ const r=await fetch(`/api/projects/${pid}/assets/${name}?key=`+encodeURIComponent($("key").value));
+ if(!r.ok)throw new Error("素材取得エラー: "+name);
+ const b=await r.blob();return new File([b],name,{type:b.type});
+}
+$("projLoad").onclick=async()=>{
+ const pid=$("projList").value;
+ if(!pid)return alert(toneText("プロジェクトを選んでにゃん"));
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ try{
+  const r=await fetch(`/api/projects/${pid}?key=`+encodeURIComponent($("key").value));
+  const proj=await r.json();if(!r.ok)throw new Error(proj.error||r.status);
+  const st=proj.state||{};currentProjectId=proj.id;
+  $("projName").value=proj.name||"";$("mode").value=st.mode||"normal";
+  $("mode").dispatchEvent(new Event("change"));
+  $("idea").value=st.idea||"";$("prompt").value=st.prompt||"";
+  $("size").value=st.size||"1024x576";$("seconds").value=st.seconds||5.2;
+  $("seed").value=st.seed??42;$("voiceAudio").checked=st.voice_audio!==false;
+  $("sfxAudio").checked=st.sfx_audio!==false;$("saveDir").value=st.save_dir||"";
+  if(st.ollama_model)$("model").value=st.ollama_model;
+  if(st.gpu_device!=null&&st.gpu_device!==""){gpuSel=String(st.gpu_device);
+   $("gpuDevice").value=gpuSel;localStorage.setItem("telaGpuDevice",gpuSel)}
+  cinemaMode=!!st.cinema_mode;$("cinemaMode").checked=cinemaMode;
+  localStorage.setItem("telaCinemaMode",cinemaMode?"1":"0");
+  cameraState=st.camera||{};saveCamera();renderCamera();
+  const sb=st.storyboard||{};
+  $("storyboardMode").checked=!!sb.enabled;
+  $("storyboardBox").style.display=sb.enabled?"block":"none";
+  sbCuts=[];
+  for(const c of (sb.cuts||[])){
+   const cut={desc:c.desc||"",line:c.dialogue||c.line||"",speaker:c.speaker||"",
+    voice:c.voice||"",dialogue_start:c.dialogue_start??"",dur:c.dur??"",file:null,url:""};
+   if(c.image){cut.file=await fetchAsset(pid,c.image);cut.url=URL.createObjectURL(cut.file)}
+   sbCuts.push(cut);
+  }
+  if(!sbCuts.length)sbCuts=[sbNewCut()];
+  dlgLines=(st.dialogue&&st.dialogue.length)?st.dialogue.map(d=>({speaker:d.speaker||"",
+   voice:d.voice||"",start:d.start??"",text:d.text||""})):[dlgNewLine()];
+  dlgRender();sbRender();syncVoiceForDialogue();
+  loadedFiles={img:null,last:null,refs:[]};
+  const assets=proj.assets||{};
+  if(assets.in_frame){loadedFiles.img=await fetchAsset(pid,assets.in_frame);
+   $("preview").src=URL.createObjectURL(loadedFiles.img);$("preview").style.display="block"}
+  if(assets.out_frame){loadedFiles.last=await fetchAsset(pid,assets.out_frame);
+   $("previewLast").src=URL.createObjectURL(loadedFiles.last);$("previewLast").style.display="block"}
+  for(const name of (assets.refs||[]))loadedFiles.refs.push(await fetchAsset(pid,name));
+  $("refThumbs").innerHTML=loadedFiles.refs.map(f=>`<img src="${URL.createObjectURL(f)}">`).join("");
+  updFrames();
+  $("projStatus").textContent=toneText("プロジェクトを読み込んだにゃん🐾 同じシードで生成すれば再現できるにゃん");
+ }catch(e){$("projStatus").textContent=toneText("読み込みエラー: "+e.message)}
+};
+$("projReport").onclick=()=>{
+ const pid=currentProjectId||$("projList").value;
+ if(!pid)return alert(toneText("先にプロジェクトを保存するか選んでにゃん"));
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ location.href=`/api/projects/${pid}/report?key=`+encodeURIComponent($("key").value);
+};
+$("projDelete").onclick=async()=>{
+ const pid=$("projList").value||currentProjectId;
+ if(!pid)return alert(toneText("プロジェクトを選んでにゃん"));
+ if(!confirm(toneText("このプロジェクトを削除するにゃん？")))return;
+ const r=await fetch(`/api/projects/${pid}?key=`+encodeURIComponent($("key").value),{method:"DELETE"});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)return alert(toneText("削除エラー: "+(j.error||r.status)));
+ if(currentProjectId===pid)currentProjectId=null;
+ $("projStatus").textContent=toneText("プロジェクトを削除したにゃん");projRefresh();
+};
+if($("key").value)projRefresh();
 
 /* v21 random face scheduler: blink always (incl. busy), random lip flap */
 (function(){
@@ -3717,6 +5460,8 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
         if u.path == "/api/status":
             self.send_json(busy_status()); return
+        if u.path == "/api/model-files":
+            self.send_json(model_files_status()); return
         if u.path == "/api/models":
             try:
                 models = ollama_models()
@@ -3730,6 +5475,78 @@ class H(BaseHTTPRequestHandler):
                                  ("uncensored", "abliterated", "dolphin")) else 2, m)
             self.send_json({"models": sorted(models, key=rank),
                             "default": OLLAMA_DEFAULT_MODEL}); return
+        if u.path == "/api/projects" or u.path.startswith("/api/projects/"):
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            if u.path == "/api/projects":
+                items = []
+                for d in sorted(PROJECTS_DIR.iterdir(), key=lambda x: -x.stat().st_mtime) if PROJECTS_DIR.exists() else []:
+                    proj = load_project(d.name) if d.is_dir() else None
+                    if proj:
+                        items.append({"id": proj["id"], "name": proj.get("name"),
+                                      "created": proj.get("created"),
+                                      "updated": proj.get("updated"),
+                                      "results": len(proj.get("results") or [])})
+                self.send_json({"projects": items}); return
+            m_p = re.match(r"^/api/projects/([a-f0-9]{32})(?:/(report|assets/([A-Za-z0-9_.-]+)))?$", u.path)
+            if not m_p:
+                self.send_json({"error": "not found"}, 404); return
+            proj = load_project(m_p.group(1))
+            if not proj:
+                self.send_json({"error": "プロジェクトが無い"}, 404); return
+            if m_p.group(2) == "report":
+                data = build_project_report(proj).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/markdown; charset=utf-8")
+                self.send_header("Content-Disposition",
+                                 f'attachment; filename="tela_project_{proj["id"][:8]}_report.md"')
+                self.send_header("Content-Length", str(len(data))); self.end_headers()
+                self.wfile.write(data); return
+            if m_p.group(3):
+                f = _project_dir(proj["id"]) / "assets" / m_p.group(3)
+                if not f.exists() or f.parent.name != "assets":
+                    self.send_json({"error": "素材が無い"}, 404); return
+                data = f.read_bytes(); self.send_response(200)
+                self.send_header("Content-Type", {
+                    ".png": "image/png", ".jpg": "image/jpeg",
+                    ".jpeg": "image/jpeg", ".webp": "image/webp"}.get(f.suffix.lower(), "application/octet-stream"))
+                self.send_header("Content-Length", str(len(data))); self.end_headers()
+                self.wfile.write(data); return
+            self.send_json(proj); return
+        m_qc = re.match(r"^/api/jobs/([a-f0-9]+)/(qc|qc-frame)$", u.path)
+        if m_qc:
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違う"}, 403); return
+            job = jobs.get(m_qc.group(1))
+            f = JOBS_DIR / m_qc.group(1) / "output.mp4"
+            if not job or job["status"] != "done" or not f.exists():
+                self.send_json({"error": "まだ完成してない"}, 409); return
+            if m_qc.group(2) == "qc-frame":
+                try:
+                    t = float(parse_qs(u.query).get("t", ["0"])[0])
+                except Exception:
+                    t = 0.0
+                data = qc_frame_jpeg(f, t)
+                if not data:
+                    self.send_json({"error": "フレーム取得失敗"}, 500); return
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Cache-Control", "private, max-age=3600")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers(); self.wfile.write(data); return
+            if parse_qs(u.query).get("force", [""])[0] == "1":
+                with _qc_lock:
+                    _qc_cache.pop(m_qc.group(1), None)
+                try:
+                    (JOBS_DIR / m_qc.group(1) / "qc.json").unlink()
+                except Exception:
+                    pass
+            data = run_qc(m_qc.group(1))
+            if data is None:
+                self.send_json({"error": "QC失敗"}, 500); return
+            self.send_json(data); return
         m = re.match(r"^/api/jobs/([a-f0-9]+)(/download)?$", u.path)
         if m:
             job = jobs.get(m.group(1))
@@ -3751,7 +5568,8 @@ class H(BaseHTTPRequestHandler):
                 self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data); return
             out = {k: job.get(k) for k in
                 ("id","status","stage","percent","error","elapsed","size_bytes","log",
-                 "seconds","size","created","mode","out_ext","save_dir","saved_path")}
+                 "seconds","size","created","mode","out_ext","save_dir","saved_path",
+                 "seed","voice_audio","sfx_audio","qc_feedback")}
             out["prompt"] = (job.get("prompt") or "")[:120]
             with lock:
                 out["position"] = (queue_ids.index(job["id"]) + 1
@@ -3770,6 +5588,16 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"error": "not found"}, 404)
     def do_DELETE(self):
         u = urlparse(self.path)
+        m_p = re.match(r"^/api/projects/([a-f0-9]{32})$", u.path)
+        if m_p:
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            d = _project_dir(m_p.group(1))
+            if not d or not d.exists():
+                self.send_json({"error": "プロジェクトが無い"}, 404); return
+            shutil.rmtree(d, ignore_errors=True)
+            self.send_json({"id": m_p.group(1), "deleted": True}); return
         m = re.match(r"^/api/jobs/([a-f0-9]+)$", u.path)
         if not m:
             self.send_json({"error": "not found"}, 404); return
@@ -3779,16 +5607,24 @@ class H(BaseHTTPRequestHandler):
         job = jobs.get(m.group(1))
         if not job:
             self.send_json({"error": "ジョブが無い"}, 404); return
+        # 待ち・生成中・完了・エラーのどれでも削除できる。
+        # 生成中はプロセスを止め、一覧表示からも完全に消す。
+        was = job.get("status")
         with queue_cond:
-            if job["id"] not in queue_ids:
-                self.send_json({"error": "待ち行列に無いので取り消せないにゃん"
-                                          "（実行中・完了・エラーは対象外）"}, 409); return
-            queue_ids.remove(job["id"])
-            job["status"] = "cancelled"; job["stage"] = "取り消し"
+            if job["id"] in queue_ids:
+                queue_ids.remove(job["id"])
+            job["cancel_requested"] = True
+            job["status"] = "cancelled"; job["stage"] = "削除"
+            deleted_jobs.add(job["id"])
+            jobs.pop(job["id"], None)
             queue_cond.notify_all()
-        _save_meta(job)
+        _kill_proc_tree(running_procs.pop(job["id"], None))
+        if was != "running":
+            shutil.rmtree(JOBS_DIR / job["id"], ignore_errors=True)
+        # 生成中はrun_jobのfinallyがフォルダを片付ける
         _status_cache["at"] = 0
-        self.send_json({"id": job["id"], "status": "cancelled"})
+        self.send_json({"id": job["id"], "status": "deleted",
+                        "deleted": True, "was_status": was})
     def parse_multipart(self):
         ctype = self.headers.get("Content-Type", "")
         m = re.search(r"boundary=(.+)$", ctype)
@@ -3815,6 +5651,22 @@ class H(BaseHTTPRequestHandler):
                 fields[name] = data.decode("utf-8", "replace")
         return fields, files
     def do_POST(self):
+        _p = urlparse(self.path).path
+        if _p in ("/api/model-files/download", "/api/model-files/cancel"):
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                body = {}
+            if not hmac.compare_digest(str(body.get("key", "")), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            if _p.endswith("/cancel"):
+                with _dl_lock:
+                    _dl["cancel"] = True
+                self.send_json({"ok": True}); return
+            started = start_model_download()
+            self.send_json({"ok": True, "started": started,
+                            **model_files_status()}); return
         path = urlparse(self.path).path
         if path == "/api/list-dirs":
             length = int(self.headers.get("Content-Length", 0))
@@ -3879,6 +5731,7 @@ class H(BaseHTTPRequestHandler):
             size = body.get("size") if body.get("size") in \
                 ("1024x576", "1280x704", "768x768", "576x1024") else "1024x576"
             model = str(body.get("model") or OLLAMA_DEFAULT_MODEL)
+            dialogue = _clean_dialogue(body.get("dialogue"))
             with lock: expanding["count"] += 1
             _status_cache["at"] = 0
             try:
@@ -3886,15 +5739,222 @@ class H(BaseHTTPRequestHandler):
                     idea, seconds, size, model,
                     bool(body.get("has_first")), bool(body.get("has_last")),
                     max(0, min(8, int(body.get("ref_count") or 0))),
-                    bool(body.get("voice_audio", True)),
+                    bool(body.get("voice_audio", True)) or bool(dialogue),
                     bool(body.get("sfx_audio", True)),
-                    parse_camera(body.get("camera")) if body.get("camera_enabled", True) else {})
+                    parse_camera(body.get("camera")) if body.get("camera_enabled", True) else {},
+                    dialogue=dialogue)
             except Exception as e:
                 self.send_json({"error": str(e)}, 502); return
             finally:
                 with lock: expanding["count"] = max(0, expanding["count"] - 1)
                 _status_cache["at"] = 0
-            self.send_json({"prompt": prompt, "model": model, "elapsed": elapsed})
+            self.send_json({"prompt": prompt, "model": model, "elapsed": elapsed,
+                            "dialogue": dialogue,
+                            "voice_audio": bool(body.get("voice_audio", True)) or bool(dialogue)})
+            return
+        if path == "/api/storyboard-prompt":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self.send_json({"error": "JSONが壊れてるにゃん"}, 400); return
+            if not hmac.compare_digest(str(body.get("key", "")), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            cuts = _clean_cuts(body.get("cuts"))
+            if not cuts:
+                self.send_json({"error": "絵コンテの説明を1カット以上入れてにゃん"}, 400); return
+            try:
+                seconds = max(1.0, min(30.0, float(body.get("seconds") or 5.2)))
+            except (TypeError, ValueError):
+                seconds = 5.2
+            size = body.get("size") if body.get("size") in \
+                ("1024x576", "1280x704", "768x768", "576x1024") else "1024x576"
+            camera = parse_camera(body.get("camera")) if body.get("camera_enabled", True) else {}
+            model = str(body.get("model") or OLLAMA_DEFAULT_MODEL)
+            dialogue = _clean_dialogue(body.get("dialogue"))
+            cut_dlg = cut_dialogue_lines(cuts, seconds)
+            speaker_map = dialogue_speaker_map(dialogue + cut_dlg)
+            voice_audio = bool(body.get("voice_audio", True)) or bool(dialogue or cut_dlg)
+            sfx_audio = bool(body.get("sfx_audio", True))
+            prompt, note, elapsed = None, "", 0
+            if body.get("use_ollama", True) and not MOCK:
+                ranges = storyboard_ranges(cuts, seconds)
+                # セリフ本文は Ollama へ渡さない（改変禁止）。話す演出だけ伝える。
+                idea = "\n".join(
+                    f"Cut {i} ({a:g}-{b:g}s): {c['desc']}"
+                    + (" / the speaker speaks one short Japanese line in this "
+                       "cut (exact line inserted later; keep face and mouth "
+                       "clearly visible, do not write the words)"
+                       if c.get("line") else "")
+                    for i, (c, (a, b)) in enumerate(zip(cuts, ranges), 1))
+                with lock: expanding["count"] += 1
+                _status_cache["at"] = 0
+                try:
+                    expanded, elapsed = expand_prompt(
+                        idea, seconds, size, model,
+                        bool(body.get("has_first")), bool(body.get("has_last")),
+                        max(0, min(8, int(body.get("ref_count") or 0))),
+                        voice_audio, sfx_audio, camera,
+                        dialogue=dialogue, cut_dialogue=cut_dlg,
+                        speaker_map=speaker_map)
+                    # 絵コンテ区間＋各カットセリフは確定ブロックとして必ず残す
+                    prompt = (expanded.rstrip() + "\n\n" +
+                              storyboard_block(cuts, seconds, speaker_map))
+                    note = f"Ollama変換（{model}）+絵コンテ確定ブロック"
+                except Exception as e:
+                    note = f"Ollama変換に失敗したため、説明文から直接プロンプトへ変換しました: {e}"
+                finally:
+                    with lock: expanding["count"] = max(0, expanding["count"] - 1)
+                    _status_cache["at"] = 0
+            if not prompt:
+                prompt = storyboard_prompt(cuts, seconds, camera,
+                                           dialogue=dialogue, sfx_audio=sfx_audio)
+                note = note or "説明文・時間区間・シネマ指定からプロンプトへ変換"
+            self.send_json({"prompt": prompt, "model": model,
+                            "elapsed": elapsed, "note": note,
+                            "dialogue": dialogue, "voice_audio": voice_audio,
+                            "ranges": storyboard_ranges(cuts, seconds)})
+            return
+        if path == "/api/projects":
+            fields, files = self.parse_multipart()
+            if not hmac.compare_digest(fields.get("key", ""), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            try:
+                state = json.loads(fields.get("project") or "{}")
+            except Exception:
+                self.send_json({"error": "プロジェクトJSONが壊れてるにゃん"}, 400); return
+            if not isinstance(state, dict):
+                self.send_json({"error": "プロジェクトJSONが壊れてるにゃん"}, 400); return
+            pid = state.get("id") if _project_dir(state.get("id")) and load_project(state.get("id")) else uuid.uuid4().hex
+            old = load_project(pid) or {}
+            proj = {"id": pid,
+                    "name": str(state.get("name") or "無題プロジェクト")[:120],
+                    "created": old.get("created") or time.time(),
+                    "state": {k: state.get(k) for k in
+                              ("mode", "idea", "prompt", "size", "seconds", "seed",
+                               "voice_audio", "sfx_audio", "cinema_mode", "camera",
+                               "ollama_model", "save_dir", "storyboard",
+                               "dialogue", "gpu_device")},
+                    "assets": {}, "asset_meta": {},
+                    "results": old.get("results") or []}
+            # 絵コンテ cuts を正規化して state へ戻す
+            sb = proj["state"].get("storyboard") or {}
+            cuts = _clean_cuts(sb.get("cuts"))
+            proj["state"]["storyboard"] = {"enabled": bool(sb.get("enabled")),
+                                           "cuts": cuts}
+            proj["state"]["dialogue"] = _clean_dialogue(
+                proj["state"].get("dialogue"))
+            if proj["state"]["dialogue"] or any(c.get("line") for c in cuts):
+                proj["state"]["voice_audio"] = True
+            d = _project_dir(pid); adir = d / "assets"
+            adir.mkdir(parents=True, exist_ok=True)
+            def save_asset(field, stem):
+                lst = files.get(field) or []
+                f = lst[0] if lst and lst[0].get("filename") else None
+                if not f:
+                    return None
+                if not f["data"] or len(f["data"]) > 30 * 1024 * 1024:
+                    raise ValueError("画像は1枚30MBまで")
+                ext = Path(f["filename"]).suffix.lower()
+                if ext not in (".png", ".jpg", ".jpeg", ".webp"):
+                    ext = ".png"
+                name = stem + ext
+                (adir / name).write_bytes(f["data"])
+                proj["asset_meta"][name] = {"bytes": len(f["data"]),
+                                            "sha256": _sha256(f["data"])}
+                return name
+            try:
+                proj["assets"]["in_frame"] = save_asset("asset_in", "in_frame")
+                proj["assets"]["out_frame"] = save_asset("asset_out", "out_frame")
+                proj["assets"]["refs"] = [n for n in
+                    (save_asset(f"asset_ref_{i}", f"ref_{i:02d}") for i in range(1, 9)) if n]
+                sb_names = []
+                for i, c in enumerate(cuts, 1):
+                    name = save_asset(f"asset_sb_{i}", f"storyboard_{i:02d}")
+                    sb_names.append(name)
+                    c["image"] = name
+                    c["has_image"] = bool(name)
+                proj["assets"]["storyboard"] = sb_names
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400); return
+            save_project_files(proj)
+            self.send_json({"id": pid, "name": proj["name"],
+                            "report_url": f"/api/projects/{pid}/report"})
+            return
+        m_qcregen = re.match(r"^/api/jobs/([a-f0-9]+)/qc-regenerate$", path)
+        if m_qcregen:
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self.send_json({"error": "JSONが壊れてるにゃん"}, 400); return
+            if not hmac.compare_digest(str(body.get("key", "")), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            src_id = m_qcregen.group(1)
+            src = jobs.get(src_id)
+            if not src or src.get("status") != "done":
+                self.send_json({"error": "再生成元の完了ジョブが無い"}, 400); return
+            if src.get("mode") == "upscale":
+                self.send_json({"error": "アップスケールジョブはQC再生成できないにゃん"}, 400); return
+            qc = run_qc(src_id)
+            if not qc:
+                self.send_json({"error": "QC結果が取れないにゃん"}, 500); return
+            block, fixes, kinds = qc_feedback_block(qc, src)
+            base_prompt = qc_soften_prompt(strip_qc_feedback(src.get("prompt") or ""), kinds)  # v58
+            prompt = base_prompt + ("\n\n" + block if block else "")
+            seed_mode = str(body.get("seed_mode") or "same")  # v55: 人物/カメラ維持のため既定は同じシード
+            try:
+                seed = int(body.get("seed")) if body.get("seed") not in (None, "") else None
+            except (TypeError, ValueError):
+                seed = None
+            if seed is None:
+                seed = (src.get("seed") or 42) if seed_mode == "same" \
+                    else secrets.randbelow(1000000)
+            jid = uuid.uuid4().hex
+            job = {k: src.get(k) for k in
+                   ("size", "frames", "seconds", "first_frame", "last_frame",
+                    "refs", "mode", "guide_video", "char_descs", "keep_audio",
+                    "voice_audio", "sfx_audio", "camera",
+                    "save_dir", "project_id", "user_prompt", "idea",
+                    "storyboard", "dialogue", "ollama_model", "gpu_device")}
+            job.update({"id": jid, "status": "queued", "stage": "開始待ち",
+                        "percent": 2, "error": None, "elapsed": None,
+                        "size_bytes": None, "log": [], "prompt": prompt,
+                        "seed": seed, "created": time.time(), "images": [],
+                        "out_ext": None, "saved_path": None,
+                        "qc_feedback": {"from_job": src_id,
+                                        "score": qc.get("score"),
+                                        "grade": qc.get("grade"),
+                                        "kinds": kinds, "fixes": fixes,
+                                        "seed_from": src.get("seed"),
+                                        "seed_mode": seed_mode}})
+            # 入力素材を元ジョブフォルダからコピーして引き継ぐ
+            src_dir = JOBS_DIR / src_id
+            jdir = JOBS_DIR / jid; jdir.mkdir(parents=True, exist_ok=True)
+            for name in [job.get("first_frame"), job.get("last_frame"),
+                         job.get("guide_video")] + list(job.get("refs") or []):
+                if name and (src_dir / name).exists():
+                    shutil.copy2(src_dir / name, jdir / name)
+            # v55実測: 元動画アンカー(first_frame/ref)は背景黒化を招いたため使わない。
+            # 人物/カメラ維持は同じシード既定+最小修正指示で行う。
+            _save_meta(job)
+            with queue_cond:
+                if len(queue_ids) >= MAX_QUEUE:
+                    job["status"] = "cancelled"; _save_meta(job)
+                    self.send_json(
+                        {"error": f"キューがいっぱいだにゃん（最大{MAX_QUEUE}件待ち）。少し待ってにゃん"},
+                        429); return
+                jobs[jid] = job
+                queue_ids.append(jid)
+                update_project_result(job)
+                position = len(queue_ids)
+                ahead = position - 1 + (1 if running["id"] else 0)
+                queue_cond.notify_all()
+            _status_cache["at"] = 0
+            self.send_json({"id": jid, "status": "queued",
+                            "position": position, "ahead": ahead,
+                            "fixes": fixes, "kinds": kinds, "seed": seed,
+                            "from_job": src_id, "score": qc.get("score")})
             return
         if path != "/api/jobs":
             self.send_json({"error": "not found"}, 404); return
@@ -3954,6 +6014,7 @@ class H(BaseHTTPRequestHandler):
                    "voice_audio": True, "sfx_audio": True, "camera": {},
                    "save_dir": save_dir, "upscale_scale": scale,
                    "upscale_src": src_name, "out_ext": None,
+                   "gpu_device": clean_gpu_device(form.getfirst("gpu_device", "")),
                    "saved_path": None}
             _save_meta(job)
             with queue_cond:
@@ -3989,6 +6050,16 @@ class H(BaseHTTPRequestHandler):
         keep_audio = form.getfirst("keep_audio", "1") != "0"
         voice_audio = form.getfirst("voice_audio", "1") != "0"
         sfx_audio = form.getfirst("sfx_audio", "1") != "0"
+        project_id = form.getfirst("project_id", "") or None
+        if project_id and not load_project(project_id):
+            project_id = None
+        storyboard = {"enabled": form.getfirst("storyboard_enabled", "0") == "1",
+                      "cuts": _clean_cuts(form.getfirst("storyboard", ""))}
+        dialogue = _clean_dialogue(form.getfirst("dialogue", ""))
+        if dialogue or any(c.get("line") for c in storyboard["cuts"]):
+            voice_audio = True  # セリフがあれば音声は自動ON
+            if mode == "v2v":
+                keep_audio = False  # 新規セリフ生成と元音声保持は両立しない
         camera = parse_camera(form.getfirst("camera", "")) if form.getfirst("camera_enabled", "1") != "0" else {}
         images, first_name, last_name, ref_names = [], None, None, []
         def add(f, stem):
@@ -4036,8 +6107,14 @@ class H(BaseHTTPRequestHandler):
                "refs": ref_names, "images": [],
                "mode": mode, "guide_video": guide_name,
                "char_descs": char_descs, "keep_audio": keep_audio,
-               "voice_audio": voice_audio, "sfx_audio": sfx_audio, "camera": camera,
-               "save_dir": save_dir, "out_ext": None, "saved_path": None}
+               "voice_audio": voice_audio, "sfx_audio": sfx_audio,
+               "camera": camera,
+               "save_dir": save_dir, "out_ext": None, "saved_path": None,
+               "project_id": project_id, "user_prompt": prompt,
+               "idea": form.getfirst("idea", "")[:4000],
+               "storyboard": storyboard, "dialogue": dialogue,
+               "ollama_model": form.getfirst("ollama_model", ""),
+               "gpu_device": clean_gpu_device(form.getfirst("gpu_device", ""))}
         if mode == "identity":
             job["prompt"] = prompt + IDENTITY_LOCK
         elif mode == "v2v":
@@ -4045,6 +6122,11 @@ class H(BaseHTTPRequestHandler):
                                              voice_audio, sfx_audio)
         if camera:
             job["prompt"] = apply_camera_directive(job["prompt"], camera, seconds)
+        all_dialogue = dialogue + cut_dialogue_lines(storyboard["cuts"], seconds)
+        if all_dialogue:
+            # 変換済みプロンプトでも重複しないよう、剥がしてから確定挿入する
+            job["prompt"] = apply_dialogue(job["prompt"], all_dialogue, seconds,
+                                           sfx_audio=sfx_audio)
         # 画像とメタを先に保存（サーバー再起動でも待ちジョブを復元できる）
         jdir = JOBS_DIR / jid; jdir.mkdir(parents=True, exist_ok=True)
         for name, data in images:
@@ -4058,6 +6140,7 @@ class H(BaseHTTPRequestHandler):
                     429); return
             jobs[jid] = job
             queue_ids.append(jid)
+            update_project_result(job)
             position = len(queue_ids)  # 待ち行列内の順番（実行中は含まない）
             ahead = position - 1 + (1 if running["id"] else 0)
             queue_cond.notify_all()

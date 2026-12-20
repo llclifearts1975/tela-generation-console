@@ -4,6 +4,8 @@
 
 ![icon](tela_generation_console_icon.png)
 
+UI labels are short, one-line text.
+
 ## 日本語
 
 tela（MiniMax H3）用のローカル動画生成コンソールです。ComfyUIのノードを
@@ -33,11 +35,11 @@ CLIフラグやHTTPサーバーから決定的に呼べるのが公式の売り�
 このコンソールはその間を埋めるもので、やることは単純です。
 
 1. **01 Input**：モードを選び、IN／OUTフレームと参照画像を入れる
-2. **02 Prompt**：簡単な日本語の指示を書く（任意でOllamaが英語プロンプト化）、
+2. **02 Prompt**：簡単な日本語の指示を書く（任意でOllamaが英語プロンプトへ変換）、
    または英語プロンプトを直接書く。サイズ・秒数・シードを決める
 3. **03 Output & Queue**：「Generate」でキューへ投入し、完成カードで
    プレビュー・ダウンロード、必要ならその場でアップスケール
-4. **04 System**：GPU／VRAM／CPU／RAMのグラフで、生成中かどうかと
+4. **04 System**：GPU／VRAM（GPU全体）／CPU／RAMのグラフで、生成中かどうかと
    取り合いが起きていないかを確認する
 
 生成そのものは tela 本体（`tela render`）が実行します。このUIは
@@ -60,7 +62,7 @@ H3-Image／Ideogram／長尺連結など広い範囲をカバーしています�
 |---|---|---|
 | 主目的 | 動画を「入れて押す」で作る | telaの全機能を使い切る |
 | 対象モデル | MiniMax H3 動画（FL2VA／Ref2VA）中心 | H3-Image、Ideogram、差し替え等も |
-| モデル入手 | 自分で置く（ファイル名を明記） | 自動ダウンロード／モデル管理あり |
+| モデル入手 | 不足分をUIから自動ダウンロード（検証付き） | 自動ダウンロード／モデル管理あり |
 | 依存 | Python標準ライブラリのみ、pip不要 | プロジェクトにより追加依存あり |
 | 日本語 | 日本語の指示→英語プロンプト変換が主役、UI12言語 | 英語／中国語中心のものが多い |
 | 見た目 | テーマ5種＋キャラクター表示 | ワークベンチ型が中心 |
@@ -113,8 +115,19 @@ H3-Image／Ideogram／長尺連結など広い範囲をカバーしています�
 V2Vで「元動画の音声をそのまま使う」がオンでも、片方をオフにすると
 元音声はそのまま使わず、選んだ音だけを生成します（声と効果音は
 元トラックから分離できないため）。両方オン＋元音声オンの時だけ
-元音声をそのまま使います。チェック状態は日本語指示→プロンプト変換
+元音声をそのまま使います。VRAM予算は8GB固定で生成します。
+
+チェック状態は日本語指示→プロンプト変換
 にも反映されます。
+
+### セリフ欄（日本語セリフ指定）
+
+日本語指示の下のセリフ欄に、話者／声の説明／開始秒／日本語セリフを
+複数行追加できます。セリフ本文は変換で書き換えられず、そのまま
+公式形式で生成プロンプトへ確定挿入され、音声チェックは自動で
+オンになります。絵コンテの各カットにもセリフ欄があります
+（空欄カットは喋りません）。短いセリフが安定します。発話時刻は
+近似的で、秒単位の厳密指定は保証されません。
 
 ### シネマモード：カメラ・効果指定チェック（v37）
 
@@ -139,6 +152,16 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
   `CAMERA:` / `EFFECTS:` 行を決定的に確定反映します（既存行は置換）。
   英語プロンプト直書きでも追記され、重複追記はしません
 - 未選択なら従来どおりのプロンプトで生成します
+
+### 絵コンテモード＋プロジェクト保存レポート（v38）
+
+「🎞 絵コンテモード」をONにすると、カット行が現れます。各カットの**左に画像をドラッグ＆ドロップ**（クリック選択も可、画像は任意）、**右に簡単な説明**、**セリフ（任意・空欄OK。書くと日本語セリフとしてプロンプトへ組み込まれ、そのカットで喋る指定になります。空欄カットは喋りません）**と秒数（空欄=自動配分）を入れ、「✨ プロンプトへ変換」でカット列＋シネマ指定から生成プロンプトを作ります（Ollamaで整える／説明文から直接変換の切替可）。プロンプトを確認・手直ししてから、通常の「▶ 生成する」で生成します。1カット目の画像はINフレーム候補、全カット画像は参照画像として渡されます（最大8枚、カットは最大12）。
+
+「💾 プロジェクト保存レポート」は、同じ動画をまた作れるよう、プロンプト／シネマ指定／IN・OUTフレーム／参照画像／絵コンテ／シード／秒数／変換モデル／設定／生成結果を `projects/<id>/` に保存します（サーバー再起動でも消えません）。読み込むと全設定と画像が復元され、同じシードで再生成できます。`report.md` には再現手順、設定、絵コンテ表、画像素材のSHA256、生成結果と最終プロンプトが記録され、UIからダウンロードできます。
+
+### 自動QC＋QCフィードバック再生成（v39/v46）
+
+完成動画はOUTPUT MONITOR下で自動QCされ、スコアと怪しい区間（黒フレーム／静止／急変／顔・手急変／文字崩れ・溶け／ぼけ等）の候補が表示されます。指摘がある場合は「修正方向」と「🛠 QC指摘で再生成」ボタンが出ます。押すと、指摘ごとの修正指示（動きを小さくゆっくりに／シャープに／文字・ロゴなし強化／明るく／止まらず動く／急変なしで滑らかに／音声を入れる）を英語の確定ブロックとして元プロンプトへ足し、元ジョブ設定を引き継いで再生成をキュー投入します。シードは新しい／同じを選択でき、プロジェクトのreport.mdにも元ジョブ・QCスコア・修正方向が記録されます。QCは候補検出であり、崩れの断定ではありません。動画の下の「◀ 前／次 ▶」ボタンで完成動画を前後に切り替えられ、QC結果も連動して保持されます。手動で切り替えた後は、キューの次の動画が完成しても表示とQCは奪われず、「🆕 最新 ▶」で最新へ戻れます。
 
 ### 日本語指示→英語プロンプト変換（Ollama、任意）
 
@@ -168,7 +191,7 @@ GPUを生成側へ明け渡します。Ollamaが無くても、英語プロン�
   （最新完成を自動で切り替え）、完了ジョブカードを押すとモニター表示を切り替えられます。
 - ComfyUIや別のtelaが生成中の間は、順番が来ても待機してから開始し、
   GPUの取り合いによる極端な遅延を避けます。左下のシステムグラフで
-  GPU使用率・VRAM・温度と、直近約2分の推移を確認できます。
+  GPU使用率・VRAM（GPU全体）・温度と、直近約2分の推移を確認できます。
 - 目安（RTX 4070 Ti実測）：1024×576・約5.2秒で約130秒。
   他のGPU作業（学習・別生成）と同時実行すると数倍〜10倍遅くなることが
   あるため、遅いと感じたらまずグラフと他プロセスを確認してください。
@@ -208,9 +231,9 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
   モデルがVRAMに常駐していると起きます。v23以降は生成直前に、キュー空の
   ComfyUI（既定8188/8189）へ自動でモデル解放を送ってから生成します
   （生成中のComfyUIには触りません）。エラー文面にはtelaログ末尾も出ます。
-- **モデルが見つからない**：`TELA_MODELS` の指すフォルダに、下記の
-  ファイル名どおりに置かれているか確認してください。ComfyUIの
-  モデルフォルダをそのまま指しても構いません。
+- **モデルが見つからない**：システム欄のモデル一覧を確認し、不足分は
+  その場で自動ダウンロードできます。ComfyUIのモデルフォルダを
+  `TELA_MODELS` でそのまま指しても構いません。
 - **Ollama変換ができない**：Ollama未導入でも生成自体は可能です。
   英語プロンプトを直接書いてください。変換を使う場合はOllamaを起動し、
   変換用LLMを取得しておいてください。
@@ -222,8 +245,7 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 
 ### 対応していないこと
 
-- 静止画生成（H3-Image／Ideogram）、モデル自動ダウンロード、
-  マルチGPU選択、ストーリーボード、サンプラー等の細部制御は
+- 静止画生成（H3-Image／Ideogram）、サンプラー等の細部制御は
   このUIの範囲外です。必要な場合は tela 公式CLIや先行UIを使ってください。
 - Windows前提です（起動バッチ、保存先ピッカー等）。サーバー自体は
   Python標準ライブラリのみですが、他OSでの動作は未検証です。
@@ -237,7 +259,13 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 - 日本語の簡単な指示 → OllamaのローカルLLMで英語プロンプトへ変換（任意）
 - アップスケール：Real-CUGAN（MIT、アニメ向け）で動画／画像を2x・3x・4x・
   FHD上限（長辺1920）。完了ジョブカードの「⬆ アップスケール」からも実行可
-- GPU／CPU／RAM／VRAMのリアルタイムグラフ＋生成中表示
+- GPU／CPU／RAM／VRAM（GPU全体）のリアルタイムグラフ＋生成中表示
+- マルチGPU選択：システム欄で生成に使うGPUを選べます（グラフも選択GPU表示。
+  選択はブラウザとプロジェクトに保存）
+- モデル自動ダウンロード：必要モデル7点（合計約66GB）の有無をシステム欄に
+  表示し、不足分だけ公式配布元（Comfy-Org/MiniMax-H3、
+  lightx2v/Minimax-h3-Turbo）からレジューム対応で取得、
+  サイズ＋SHA256検証後に配置します（実行キー必須、キャンセル可）
 - 保存先フォルダ指定（エクスプローラー風ピッカー付き）
 - テーマ5種（みお／サイバー／明るいシンプル／パステル／黒系）、
   歯車ボタンから設定。みおテーマではまばたき・にっこり・口パクが動きます
@@ -254,18 +282,22 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 | Windows PC + NVIDIA GPU（VRAM 8GB以上目安） | 必須 | — |
 | Python 3.10以降（標準ライブラリのみ、pip不要） | 必須 | https://www.python.org/ |
 | tela 本体（tela.exe） | 必須 | https://github.com/sfumato-ai/tela |
-| MiniMax H3 モデル重み（下記ファイル名） | 必須 | 各自ダウンロード |
-| turbo LoRA（下記ファイル名） | 必須 | 各自ダウンロード |
+| MiniMax H3 モデル重み（下記ファイル名） | 必須 | UIから自動ダウンロード可 |
+| turbo LoRA（下記ファイル名） | 必須 | UIから自動ダウンロード可 |
 | ffmpeg / ffprobe | 必須 | https://ffmpeg.org/ （PATHに通す） |
 | Real-CUGAN ncnn-vulkan | アップスケール時のみ | https://github.com/nihui/realcugan-ncnn-vulkan/releases |
 | Ollama + 日本語変換用LLM | 任意 | https://ollama.com/ |
 
-モデルフォルダ（`TELA_MODELS`）に置くファイル名（コードが固定参照します）:
+モデルフォルダ（`TELA_MODELS`）に置くファイル（コードが固定参照します。
+不足分はUIのシステム欄から自動ダウンロードできます）:
 
-- `minimax_h3_fl2va_pruned_int8_convrot.safetensors`
-- `minimax_h3_ref2va_pruned_int8_convrot.safetensors`
-- `minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`
-- `minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors`
+- `diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors`（21.0GB）
+- `diffusion_models/minimax_h3_ref2va_pruned_int8_convrot.safetensors`（21.0GB）
+- `text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors`（15.7GB）
+- `vae/minimax_h3_video_vae_fp16.safetensors`（5.2GB）
+- `vae/minimax_h3_audio_vae_fp32.safetensors`（0.6GB）
+- `loras/minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors`（2.0GB）
+- `loras/minimax_h3_ref2v_turbo_4step_v0.1_comfyui_bf16.safetensors`（2.0GB）
 
 ComfyUIがインストールされていなくても、モデルファイルさえあれば使えます
 （既存ComfyUIのモデルフォルダを `TELA_MODELS` で指してもOK）。
@@ -275,7 +307,7 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 ### インストール
 
 1. tela公式の手順で tela 本体を導入する
-2. モデル重みとLoRAをモデルフォルダに置く
+2. モデル重みとLoRAをモデルフォルダに置く（不足分は起動後UIから自動ダウンロード可）
 3. このリポジトリをダウンロードし、`config.example.bat` を参考に
    環境変数で各パスを指定する（未指定時の既定は下表）
 4. `launch_tela_generation_console.bat` をダブルクリックする
@@ -330,6 +362,8 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
   [ENTERPRISE.md](https://github.com/sfumato-ai/tela/blob/main/ENTERPRISE.md)
   （enterprise@scrapegraphai.com）です。
 - Real-CUGAN: MIT（Copyright (c) 2019 nihui）。同梱せず公式リリースへ誘導しています。
+- Orbitronフォント（生成％表示用、数字と％のみのサブセットを埋め込み）:
+  SIL Open Font License 1.1（[ORBITRON_OFL.txt](ORBITRON_OFL.txt)）。商用利用・同梱可。
 - ffmpeg／Ollama: 同梱していません。利用者が導入したものを呼び出すだけです。
   ffmpegはLGPL-2.1以降（GPLコンポーネント入りビルドあり）、Ollamaと各LLMは
   それぞれのライセンスに従ってください。
@@ -371,7 +405,7 @@ syntax. This console fills that gap with four panels:
    directly; set size, duration and seed
 3. **03 Output & Queue** — press Generate, then preview / download from the
    finished job card, and upscale in place if needed
-4. **04 System** — GPU / VRAM / CPU / RAM graphs so you can see whether
+4. **04 System** — GPU / VRAM (whole GPU) / CPU / RAM graphs so you can see whether
    generation is running and whether something else is hogging the GPU
 
 Generation itself is done by tela (`tela render`). This UI only collects
@@ -445,6 +479,16 @@ source track). The source audio is reused verbatim only when both
 checkboxes and keep-source-audio are on. The checkbox state also
 feeds the Japanese-idea → prompt conversion.
 
+### Dialogue lines (exact Japanese speech)
+
+Under the Japanese idea box, add dialogue rows (speaker / voice
+description / start second / Japanese line). The line text is never
+rewritten by conversion; it is inserted verbatim in the official
+format into the generation prompt, and the voice checkbox turns on
+automatically. Each storyboard cut also has a dialogue field (empty
+cuts stay silent). Short lines are most stable; speech timing is
+approximate, not second-exact.
+
 ### Cinema mode: camera & effect picker (v37)
 
 Turn on “🎬 Cinema mode” under the prompt box and the “🎥 Camera” section powers on like an old CRT: a centre dot blooms into a horizontal phosphor line, expands vertically with flicker, scanlines and a curved vignette, then settles (turning off collapses it back to a line and a dot; reduced-motion environments get instant open/close) (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 98 checkbox
@@ -477,6 +521,16 @@ infrared look, …). Checked terms are added to the prompt as
   prompts get the same treatment, without duplication
 - With nothing checked, prompts generate exactly as before
 
+### Storyboard mode + project save report (v38)
+
+Turn on "🎞 Storyboard mode" to get cut rows: **drag & drop an image on the left** (click to pick also works; images are optional), write a **short description on the right**, an **optional dialogue line (may be empty; when filled it is embedded in the prompt as exact Japanese speech for that cut, and cuts left empty have no speech)**, plus optional seconds (blank = auto-split), then "✨ Convert to prompt" builds the generation prompt from the cut list + cinema choices (optional Ollama polish, or direct conversion from the descriptions). Check or edit the prompt, then generate with the normal "▶ Generate" button; the first cut image becomes the IN-frame candidate and all cut images are passed as references (max 8 images, max 12 cuts).
+
+"💾 Project save report" stores prompt / cinema choices / IN & OUT frames / references / storyboard / seed / seconds / conversion model / settings / generation results under `projects/<id>/` so the same video can be made again (survives server restarts). Loading a project restores every setting and image for same-seed regeneration. `report.md` records reproduction steps, settings, the storyboard table, SHA256 of image assets, results and the final prompt, and can be downloaded from the UI.
+
+### Auto-QC + QC-feedback regeneration (v39/v46)
+
+Finished videos are auto-QC'd under the OUTPUT MONITOR, showing a score and candidate problem ranges (black frames / freeze / sudden changes / face-hand jumps / text-melting / blur). When issues are found, a "Fix direction" line and a "🛠 Regenerate with QC fixes" button appear. Clicking it appends per-issue correction directives (smaller slower movement / sharper focus / stronger no-text / brighter / keep moving / smooth with no sudden changes / include audio) to the original prompt as a fixed English block and queues a regeneration inheriting the original job settings. Choose a new or the same seed; the project report.md also records the source job, QC score and fix directions. QC is candidate detection, not a verdict that something is broken. Use the "◀ Prev / Next ▶" buttons under the video to browse finished videos; each video's QC result is kept and switches with it. After manual browsing, a queued job finishing no longer steals the preview or its QC — jump back with "🆕 Latest ▶".
+
 ### Japanese idea → English prompt (Ollama, optional)
 
 A simple instruction such as "she waves with a smile in a maid café and
@@ -501,7 +555,7 @@ who; and add on-screen text/logos in post rather than in generation.
   in the OUTPUT MONITOR automatically (switching to the newest completion);
   click a finished job card to show it in the monitor instead.
 - If ComfyUI or another tela is busy, your job waits its turn instead of
-  fighting for the GPU. The system panel shows GPU / VRAM / temperature
+  fighting for the GPU. The system panel shows GPU / VRAM (whole GPU) / temperature
   with roughly the last two minutes of history.
 - Reference point (RTX 4070 Ti): 1024×576, ~5.2 s ≈ 130 s. Running other
   GPU work at the same time (training, another render, a resident LM
@@ -542,8 +596,9 @@ or faces that already broke during generation.
   console automatically asks idle ComfyUI instances (default 8188/8189) to
   unload their models before generating (busy instances are left alone),
   and error messages include the tail of the tela log.
-- **Model not found** — check the exact filenames under `TELA_MODELS`.
-  Pointing it at an existing ComfyUI models folder is fine.
+- **Model not found** — check the System panel model list; missing files
+  can be auto-downloaded there. Pointing `TELA_MODELS` at an existing
+  ComfyUI models folder is fine.
 - **Ollama conversion fails** — generation still works without Ollama;
   write the English prompt directly, or start Ollama and pull a model.
 - **Face changes / hands break** — use identity lock with reference #1 as
@@ -554,9 +609,8 @@ or faces that already broke during generation.
 
 ### Out of scope
 
-Still-image generation (H3-Image / Ideogram), automatic model downloads,
-multi-GPU selection, storyboards and fine sampler control are not in this
-UI; use the official tela CLI or the fuller UIs above for those.
+Still-image generation (H3-Image / Ideogram) and fine sampler control
+are not in this UI; use the official tela CLI or the fuller UIs above.
 Windows is assumed (launcher batch files, save-folder picker); the server
 itself is Python standard library only, but other OSes are unverified.
 
@@ -568,7 +622,14 @@ itself is Python standard library only, but other OSes are unverified.
 - Job queue (max 20 waiting, FIFO; past jobs show newest 5 with older ones folded, restart clears history & queue)
 - Simple Japanese idea → detailed English prompt via a local Ollama LLM (optional)
 - Upscale with Real-CUGAN (MIT, anime-tuned): 2x / 3x / 4x / FHD cap (long edge 1920)
-- Real-time GPU / CPU / RAM / VRAM graphs + generating indicator
+- VRAM budget is fixed at 8GB
+- Real-time GPU / CPU / RAM / VRAM (whole GPU) graphs + generating indicator
+- Multi-GPU selection: pick the GPU used for generation in the System panel
+  (graphs follow the selection; saved in browser + project)
+- Automatic model download: the System panel shows the 7 required model
+  files (~66 GB total) and downloads only the missing ones from the
+  official sources (Comfy-Org/MiniMax-H3, lightx2v/Minimax-h3-Turbo)
+  with resume, size + SHA256 verification (access key required)
 - Save-folder picker (Explorer-style)
 - 5 themes (Mio / Cyber / Light / Pastel / Noir) behind the gear button;
   Mio blinks, smiles and lip-syncs
@@ -581,7 +642,7 @@ This UI alone cannot generate. Model weights and LLMs are **not** bundled.
 - Windows PC + NVIDIA GPU (8 GB+ VRAM recommended)
 - Python 3.10+ (standard library only, no pip installs)
 - tela itself: https://github.com/sfumato-ai/tela
-- MiniMax H3 weights + turbo LoRAs (exact filenames in the Japanese section above)
+- MiniMax H3 weights + turbo LoRAs (exact filenames above; missing files can be auto-downloaded from the UI)
 - ffmpeg / ffprobe on PATH
 - Real-CUGAN ncnn-vulkan (only for upscaling):
   https://github.com/nihui/realcugan-ncnn-vulkan/releases
@@ -593,7 +654,7 @@ ComfyUI does not need to be installed — you only need the model files
 ### Install
 
 1. Install tela following its official instructions.
-2. Put the weights and LoRAs in your models folder.
+2. Put the weights and LoRAs in your models folder (or auto-download the missing ones from the UI after launch).
 3. Download this repository and set paths via environment variables
    (see `config.example.bat` and the table above).
 4. Double-click `launch_tela_generation_console.bat`
@@ -635,6 +696,8 @@ ComfyUI does not need to be installed — you only need the model files
   Commercial licensing: [ENTERPRISE.md](https://github.com/sfumato-ai/tela/blob/main/ENTERPRISE.md)
   (enterprise@scrapegraphai.com).
 - Real-CUGAN: MIT (Copyright (c) 2019 nihui), not bundled.
+- Orbitron font (digits/% subset embedded for the progress percentage):
+  SIL Open Font License 1.1 ([ORBITRON_OFL.txt](ORBITRON_OFL.txt)); commercial use and bundling permitted.
 - ffmpeg / Ollama: not bundled; the UI only calls user-installed copies.
   ffmpeg is LGPL-2.1-or-later (some builds include GPL components);
   Ollama and each LLM follow their own licenses.
