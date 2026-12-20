@@ -136,9 +136,11 @@ GPUを生成側へ明け渡します。Ollamaが無くても、英語プロン�
 
 ### キューと生成中の挙動
 
-- 待ちキューは最大20件、FIFO（入れた順）です。サーバーを再起動しても
-  キューは復元されます。ブラウザを更新しても生成は止まりません
-  （生成はサーバー側で管理しています）。
+- 待ちキューは最大20件、FIFO（入れた順）です。ブラウザを更新しても生成は止まりません
+  （生成はサーバー側で管理しています）。過去ジョブは新しい5件だけ表示し、
+  それより古い分は折り畳まれます（ボタンで展開できます）。サーバーを再起動すると
+  投入ジョブ（履歴・キュー）はクリアされます。保存先フォルダへコピー済みの
+  完成ファイルは残ります。
 - ComfyUIや別のtelaが生成中の間は、順番が来ても待機してから開始し、
   GPUの取り合いによる極端な遅延を避けます。左下のシステムグラフで
   GPU使用率・VRAM・温度と、直近約2分の推移を確認できます。
@@ -206,7 +208,7 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 - 最初フレーム／最後フレーム（任意）＋参照画像 最大8枚＋参照動画1本（V2V動きトレース）
 - 1〜30秒指定（24fps換算。長いほどGPU時間と破綻リスクが増えます）
 - 人物固定モード（参照1枚目で顔・髪・体型を固定）
-- 生成キュー（待ち最大20件、FIFO、サーバー再起動後も復元）
+- 生成キュー（待ち最大20件、FIFO。過去ジョブは新しい5件表示＋古い分は折り畳み、サーバー再起動で履歴・キューをクリア）
 - 日本語の簡単な指示 → OllamaのローカルLLMで英語プロンプトへ変換（任意）
 - アップスケール：Real-CUGAN（MIT、アニメ向け）で動画／画像を2x・3x・4x・
   FHD上限（長辺1920）。完了ジョブカードの「⬆ アップスケール」からも実行可
@@ -434,8 +436,11 @@ who; and add on-screen text/logos in post rather than in generation.
 
 ### Queue and behaviour while generating
 
-- Up to 20 waiting jobs, FIFO, restored after a server restart. Refreshing
-  the browser does not stop generation (the server owns the jobs).
+- Up to 20 waiting jobs, FIFO. Refreshing the browser does not stop
+  generation (the server owns the jobs). Only the 5 newest past jobs are
+  shown; older ones are folded away (expandable via button). Restarting
+  the server clears submitted jobs (history & queue); finished files
+  already copied to the save folder remain.
 - If ComfyUI or another tela is busy, your job waits its turn instead of
   fighting for the GPU. The system panel shows GPU / VRAM / temperature
   with roughly the last two minutes of history.
@@ -501,7 +506,7 @@ itself is Python standard library only, but other OSes are unverified.
 - First/last frame (optional) + up to 8 reference images + 1 reference video (V2V motion trace)
 - 1–30 s duration (24 fps; longer = more GPU time and breakup risk)
 - Identity-lock mode (face / hair / body fixed from reference #1)
-- Job queue (max 20 waiting, FIFO, restored after server restart)
+- Job queue (max 20 waiting, FIFO; past jobs show newest 5 with older ones folded, restart clears history & queue)
 - Simple Japanese idea → detailed English prompt via a local Ollama LLM (optional)
 - Upscale with Real-CUGAN (MIT, anime-tuned): 2x / 3x / 4x / FHD cap (long edge 1920)
 - Real-time GPU / CPU / RAM / VRAM graphs + generating indicator

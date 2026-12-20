@@ -39,6 +39,7 @@ def load_key():
     f.write_text(k)
     return k
 KEY = load_key()
+BOOT_ID = uuid.uuid4().hex  # 起動ごとに変わる。ブラウザ側の履歴クリア判定用
 
 jobs = {}
 queue_ids = []  # FIFO待ち行列（実行中は含まない）
@@ -63,35 +64,11 @@ def _save_meta(job):
     except Exception:
         pass
 
-# 再起動時の復元: 完了済みはDL可、待ち／実行中だったものはキューへ戻す
-_restored = []
-for _d in JOBS_DIR.iterdir() if JOBS_DIR.exists() else []:
-    if not _d.is_dir():
-        continue
-    _out = _d / "output.mp4"
-    if not _out.exists():
-        _out = _d / "output.png"
-    _meta = {}
-    try:
-        _meta = json.loads((_d / "meta.json").read_text(encoding="utf-8"))
-    except Exception:
-        pass
-    if _out.exists() and _out.stat().st_size:
-        jobs[_d.name] = {"id": _d.name, "status": "done", "stage": "完了", "percent": 100,
-                         "error": None, "elapsed": None, "size_bytes": _out.stat().st_size,
-                         "log": [], "frames": _meta.get("frames", 124),
-                         "seconds": _meta.get("seconds"), "size": _meta.get("size"),
-                         "prompt": _meta.get("prompt", ""), "created": _meta.get("created"),
-                         "mode": _meta.get("mode", "normal"),
-                         "out_ext": _out.suffix, "save_dir": _meta.get("save_dir"),
-                         "saved_path": _meta.get("saved_path")}
-    elif _meta.get("status") in ("queued", "running") and (_meta.get("prompt") or _meta.get("mode") == "upscale"):
-        _job = dict(_meta, status="queued", stage="開始待ち", percent=2,
-                    error=None, elapsed=None, size_bytes=None, log=[], images=[])
-        jobs[_d.name] = _job
-        _restored.append(_job)
-for _job in sorted(_restored, key=lambda j: j.get("created") or 0):
-    queue_ids.append(_job["id"])
+# 再起動時は投入ジョブをクリアする（履歴・キュー・ジョブフォルダを残さない）。
+# 保存先フォルダへコピー済みの完成ファイルは消さない。
+for _d in list(JOBS_DIR.iterdir()) if JOBS_DIR.exists() else []:
+    if _d.is_dir() and re.fullmatch(r"[a-f0-9]{32}", _d.name):
+        shutil.rmtree(_d, ignore_errors=True)
 
 KNOTS = "1.0,0.976744,0.947368,0.909091,0.857143,0.782609,0.666667,0.461538,0.0"
 
@@ -342,7 +319,7 @@ def busy_status():
              "comfy_port": comfy_port, "external_tela": bool(external),
              "expanding": expanding["count"] > 0,
              "queue": queue_info, "queue_count": len(queue_info),
-             "max_queue": MAX_QUEUE, "system": system_metrics()}
+             "max_queue": MAX_QUEUE, "boot_id": BOOT_ID, "system": system_metrics()}
     _status_cache.update(at=now, value=value)
     return value
 
@@ -1128,6 +1105,8 @@ button:disabled{opacity:.42;cursor:wait}
 .qcancel{flex:none;width:auto;margin:0;padding:7px 11px;font-size:12px;background:rgba(255,56,96,.18);
  border:1px solid rgba(255,56,96,.55);color:#ffb3c2;clip-path:none}
 #myJobs{display:none}
+.foldbtn{width:100%;margin-top:11px;padding:11px 12px;font-size:13px;font-weight:800;letter-spacing:.08em;color:#cfe9ff;background:rgba(2,7,18,.75);border:1px dashed var(--line2);cursor:pointer;text-align:center}
+.foldbtn:hover{border-color:var(--cyan);color:var(--cyan)}
 .jobcard{background:rgba(2,7,18,.8);border:1px solid var(--line2);border-left:3px solid var(--violet);
  padding:13px 14px;margin-top:11px}
 .barwrap{height:12px;background:rgba(0,229,255,.08);border:1px solid rgba(0,229,255,.22);overflow:hidden;margin-top:11px}
@@ -1759,10 +1738,11 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   <div id="myJobs"><h2>投入したジョブ</h2><div id="myJobList"></div></div>
   <div class="note">変換はPCのOllama（ローカルLLM）で、外部には送らないにゃん。生成開始時にLLMはVRAMから自動で降りるにゃん。<br>
   目安：<b>1024×576・約5.2秒で約130秒</b>（実測）。秒数が長いほど時間も崩れリスクも増えるにゃん（15秒超は特に）。<br>
-  生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾</div>
+  生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾<br>
+  過去ジョブは新しい5件だけ表示し、それより古い分は折り畳まれるにゃん。サーバーを再起動すると投入ジョブ（履歴・キュー）はクリアされるにゃん（保存先フォルダへコピー済みの完成ファイルは残るにゃん）。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v23 VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v24 JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -1871,6 +1851,9 @@ const EN_MAP=[
  ["完了した動画は下のジョブカードに","Finished videos appear in the job cards below with"],
  ["プレビュー＋ダウンロードで出るにゃん","preview + download."],
  ["キュー","Queue"],["投入したジョブ","Your jobs"],
+ ["過去のジョブを表示（","Show older jobs ("],["過去のジョブを折り畳む（","Hide older jobs ("],["件）",")"],
+ ["過去ジョブは新しい5件だけ表示し、それより古い分は折り畳まれるにゃん。サーバーを再起動すると投入ジョブ（履歴・キュー）はクリアされるにゃん（保存先フォルダへコピー済みの完成ファイルは残るにゃん）。",
+  "Only the 5 newest past jobs are shown; older ones are folded away. Restarting the server clears submitted jobs (history & queue); finished files already copied to the save folder remain."],
  ["変換はPCのOllama（ローカルLLM）で、外部には送らないにゃん。生成開始時にLLMはVRAMから自動で降りるにゃん。",
   "Conversion runs on Ollama (local LLM) on this PC — nothing is sent outside. The LLM is unloaded from VRAM when generation starts."],
  ["目安：","Guide: "],["1024×576・約5.2秒で約130秒","1024×576, ~5.2 s ≈ 130 s"],["（実測）。秒数が長いほど時間も崩れリスクも増えるにゃん（15秒超は特に）。",
@@ -2047,6 +2030,7 @@ const setFav=e=>{fav.href="data:image/svg+xml,"+encodeURIComponent(`<svg xmlns='
 async function pollStatus(){
  try{
   const s=await (await fetch("/api/status")).json();
+  if(s.boot_id&&s.boot_id!==BOOT_ID){location.reload();return}
   const b=$("busyBanner"),qc=s.queue_count||0;
   renderQueue(s);renderSystem(s);
   $("go").disabled=false;
@@ -2215,17 +2199,17 @@ $("expand").onclick=async()=>{
  }catch(e){$("expandStatus").textContent=toneText("変換エラー: "+e.message)}
  clearInterval(tick);$("expand").disabled=false;
 };
+const BOOT_ID="__BOOT_ID__";
 let myJobIds=[];
 try{myJobIds=JSON.parse(localStorage.getItem("telaMyJobs")||"[]")}catch(e){myJobIds=[]}
+if(localStorage.getItem("telaBootId")!==BOOT_ID){
+ myJobIds=[];localStorage.removeItem("telaMyJobs");
+ localStorage.setItem("telaBootId",BOOT_ID);
+}
+let pastExpanded=false;
+function togglePastJobs(){pastExpanded=!pastExpanded;pollMyJobs()}
 const jobState={};
-async function pollMyJobs(){
- if(!myJobIds.length){$("myJobs").style.display="none";return}
- $("myJobs").style.display="block";
- await Promise.all(myJobIds.map(async id=>{
-  try{jobState[id]=await (await fetch("/api/jobs/"+id)).json()}catch(e){}
- }));
- $("myJobList").innerHTML=myJobIds.map(id=>{
-  const s=jobState[id];if(!s)return "";
+function jobCard(id,s){
   const label=s.status==="queued"?`⏳ ${esc(toneText("待ち"))}${s.position??"?"}${esc(toneText("番目"))}`:
     s.status==="running"?`🔴 ${esc(toneText(s.stage||"生成中"))} ${Math.floor(s.percent||0)}%`:
     s.status==="done"?esc(toneText("✅ 完了")):s.status==="cancelled"?esc(toneText("🚫 取り消し済み")):esc(toneText("❌ エラー"));
@@ -2242,7 +2226,45 @@ async function pollMyJobs(){
    ${s.saved_path?`<div class="savedpath">💾 ${esc(s.saved_path)}</div>`:""}
    ${(s.log&&s.log.length)?`<details><summary>${esc(toneText("ログ"))}</summary><pre>${esc(toneText(s.log.join("\n")))}</pre></details>`:""}
   </div>`;
- }).join("");
+}
+async function pollMyJobs(){
+ if(!myJobIds.length){$("myJobs").style.display="none";return}
+ try{
+  const st=await (await fetch("/api/status")).json();
+  if(st.boot_id&&st.boot_id!==BOOT_ID){location.reload();return}
+ }catch(e){}
+ $("myJobs").style.display="block";
+ await Promise.all(myJobIds.map(async id=>{
+  try{
+   const r=await fetch("/api/jobs/"+id);
+   if(r.status===404){delete jobState[id];return}
+   jobState[id]=await r.json();
+  }catch(e){}
+ }));
+ const alive=myJobIds.filter(id=>jobState[id]);
+ if(alive.length!==myJobIds.length){
+  myJobIds=alive;localStorage.setItem("telaMyJobs",JSON.stringify(myJobIds));
+  if(!myJobIds.length){$("myJobs").style.display="none";return}
+ }
+ // 実行中・待ちは常時表示。過去ジョブ（完了/エラー/取り消し）は新しい5件だけ表示し、
+ // それより古い分は通常折り畳む（ボタンで展開/折り畳み切替）。
+ let pastSeen=0,foldInserted=false,html="";
+ const pastTotal=myJobIds.filter(id=>!["queued","running"].includes(jobState[id].status)).length;
+ const hiddenCount=Math.max(0,pastTotal-5);
+ for(const id of myJobIds){
+  const s=jobState[id];
+  const isPast=!["queued","running"].includes(s.status);
+  if(isPast){
+   pastSeen++;
+   if(pastSeen>5&&!foldInserted){
+    foldInserted=true;
+    html+=`<button class="foldbtn" onclick="togglePastJobs()">${pastExpanded?"▾":"▸"} ${esc(toneText(pastExpanded?"過去のジョブを折り畳む（":"過去のジョブを表示（"))}${hiddenCount}${esc(toneText("件）"))}</button>`;
+   }
+   if(pastSeen>5&&!pastExpanded)continue;
+  }
+  html+=jobCard(id,s);
+ }
+ $("myJobList").innerHTML=html;
 }
 pollMyJobs();setInterval(pollMyJobs,2000);
 $("go").onclick=async()=>{
@@ -2363,7 +2385,7 @@ class H(BaseHTTPRequestHandler):
     def do_GET(self):
         u = urlparse(self.path)
         if u.path == "/":
-            b = HTML.encode(); self.send_response(200)
+            b = HTML.replace("__BOOT_ID__", BOOT_ID).encode(); self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Cache-Control", "no-store")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
@@ -2393,7 +2415,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "public, max-age=86400")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path == "/health":
-            self.send_json({"ok": True, "mock": MOCK, "running": running["id"]}); return
+            self.send_json({"ok": True, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
         if u.path == "/api/status":
             self.send_json(busy_status()); return
         if u.path == "/api/models":
