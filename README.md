@@ -159,6 +159,39 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 
 「💾 プロジェクト保存レポート」は、同じ動画をまた作れるよう、プロンプト／シネマ指定／IN・OUTフレーム／参照画像／絵コンテ／シード／秒数／変換モデル／設定／生成結果を `projects/<id>/` に保存します（サーバー再起動でも消えません）。読み込むと全設定と画像が復元され、同じシードで再生成できます。`report.md` には再現手順、設定、絵コンテ表、画像素材のSHA256、生成結果と最終プロンプトが記録され、UIからダウンロードできます。
 
+### 延長（続きを生成）＋区間結合（v60）
+
+完成動画をOUTPUT MONITORで選ぶと、その下の「🔗 延長」パネルで
+**「▶ 続きを生成」**が押せます。元動画の最後の安定フレーム（終端0.6秒から
+ブレの少ないフレームを自動選択）が次のINフレームになり、プロンプト
+（編集可能）／参照画像／シネマ指定／秒数／音声・効果音設定を引き継ぎます。
+**人物強化モードで作った動画なら、人物強化と人物参照画像を自動で
+引き継ぎ**、「人物強化を引き継ぎました」と表示されます。内部指示は
+「最後のフレーム＝ポーズ・背景・カメラ位置、参照画像＝顔・髪・衣装」と
+役割分担します。入力欄の「🔗 続きも人物固定で繋ぐ」をONにすると、
+完成後に延長ボタンが目立つ形になります（入口は2つ、中身は同じ延長
+エンジンです）。
+
+- **繰り返し回数**を指定すると、その回数だけ自動で区間を生成し、
+  「最後に1本へ結合」がONなら自動で1本のmp4へ結合して書き出します
+  （合計10区間まで）。結合時は次区間の冒頭重複4フレームを切り、
+  4フレームのクロスフェードで継ぎ目を緩和します
+- 区間はタイムライン **[1][2][3]…** で保持され、区間ごとに
+  **「ここだけ作り直す」**（リテイク）と「外す」ができます。途中区間を
+  作り直すと後続区間は継ぎ目が古くなるため破線表示になります
+- **継ぎ目QCスコア**が区間ごとに表示されます（前区間末尾と次区間冒頭の
+  フレーム差分・色味差・エッジ比、区間内の通常の動き量で補正）。
+  70点未満の区間だけ「作り直し推奨」が出ます
+- 「🎞 絵コンテのカットを区間プロンプトにする」をONにすると、絵コンテの
+  各カット説明がそのまま延長区間のプロンプト列になります
+  （絵コンテ＋延長＋区間リテイク＋自動結合の一連の流れ）
+- プロジェクト保存レポートにも区間構成・各区間プロンプト・引き継ぎ設定・
+  継ぎ目QCが記録されます
+
+繋ぐほど顔・衣装・背景のドリフトは少しずつ積み重なります。人物参照を
+毎区間引き継ぐことで抑えますが、無限に同一人物を保てる保証はありません。
+継ぎ目QCと区間リテイクで悪い区間だけ直す運用を想定しています。
+
 ### 自動QC＋QCフィードバック再生成（v39/v46）
 
 完成動画はOUTPUT MONITOR下で自動QCされ、スコアと怪しい区間（黒フレーム／静止／急変／顔・手急変／文字崩れ・溶け／ぼけ等）の候補が表示されます。指摘がある場合は「修正方向」と「🛠 QC指摘で再生成」ボタンが出ます。押すと、指摘ごとの修正指示（動きを小さくゆっくりに／シャープに／文字・ロゴなし強化／明るく／止まらず動く／急変なしで滑らかに／音声を入れる）を英語の確定ブロックとして元プロンプトへ足し、元ジョブ設定を引き継いで再生成をキュー投入します。シードは新しい／同じを選択でき、プロジェクトのreport.mdにも元ジョブ・QCスコア・修正方向が記録されます。QCは候補検出であり、崩れの断定ではありません。動画の下の「◀ 前／次 ▶」ボタンで完成動画を前後に切り替えられ、QC結果も連動して保持されます。手動で切り替えた後は、キューの次の動画が完成しても表示とQCは奪われず、「🆕 最新 ▶」で最新へ戻れます。
@@ -526,6 +559,41 @@ infrared look, …). Checked terms are added to the prompt as
 Turn on "🎞 Storyboard mode" to get cut rows: **drag & drop an image on the left** (click to pick also works; images are optional), write a **short description on the right**, an **optional dialogue line (may be empty; when filled it is embedded in the prompt as exact Japanese speech for that cut, and cuts left empty have no speech)**, plus optional seconds (blank = auto-split), then "✨ Convert to prompt" builds the generation prompt from the cut list + cinema choices (optional Ollama polish, or direct conversion from the descriptions). Check or edit the prompt, then generate with the normal "▶ Generate" button; the first cut image becomes the IN-frame candidate and all cut images are passed as references (max 8 images, max 12 cuts).
 
 "💾 Project save report" stores prompt / cinema choices / IN & OUT frames / references / storyboard / seed / seconds / conversion model / settings / generation results under `projects/<id>/` so the same video can be made again (survives server restarts). Loading a project restores every setting and image for same-seed regeneration. `report.md` records reproduction steps, settings, the storyboard table, SHA256 of image assets, results and the final prompt, and can be downloaded from the UI.
+
+### Extend (generate continuation) + segment join (v60)
+
+Select a finished video in the OUTPUT MONITOR and press
+**“▶ Generate continuation”** in the “🔗 Extend” panel below it. The last
+stable frame of the source video (auto-picked from the final 0.6 s) becomes
+the next IN frame, and the prompt (editable), reference images, cinema
+choices, duration and voice/SFX settings carry over. **If the source was
+made in identity-lock mode, identity lock and the character references carry
+over automatically** (“Identity lock carried over” is shown). Internally the
+roles are split: last frame = pose / background / camera position,
+references = face / hair / outfit. Turning on “🔗 Keep identity locked when
+continuing” in the input panel makes the extend button stand out after
+completion (two entrances, one extend engine).
+
+- Set **Repeat** to generate that many segments automatically; with
+  “Join into one video at the end” ON they are joined into a single mp4
+  (up to 10 segments total). Joining trims the duplicated first 4 frames of
+  each following segment and crossfades 4 frames at each seam
+- Segments are kept as a timeline **[1][2][3]…**; each segment can be
+  **retaken individually** or removed. Retaking a middle segment marks later
+  segments with a dashed border (their seams are stale)
+- A **seam QC score** is shown per segment (frame difference, color
+  difference and edge ratio across the seam, corrected by the segment's own
+  motion level). Only segments below 70 are flagged “Retake recommended”
+- With “🎞 Use storyboard cuts as segment prompts” ON, each storyboard cut
+  description becomes one continuation segment prompt
+  (storyboard + extend + per-segment retake + auto-join as one flow)
+- Project reports record the segment layout, per-segment prompts, inherited
+  settings and seam QC scores
+
+Drift in face, outfit and background accumulates a little with each join.
+Carrying the character references into every segment suppresses it, but
+identity is not guaranteed forever; the intended workflow is to fix only bad
+segments using seam QC and per-segment retake.
 
 ### Auto-QC + QC-feedback regeneration (v39/v46)
 
