@@ -55,6 +55,7 @@ def _save_meta(job):
                 ("id", "status", "prompt", "size", "frames", "seed", "seconds",
                  "first_frame", "last_frame", "refs", "created", "error",
                  "mode", "guide_video", "char_descs", "keep_audio",
+                 "voice_audio", "sfx_audio",
                  "save_dir", "upscale_scale", "upscale_src", "out_ext",
                  "saved_path")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
@@ -476,7 +477,8 @@ def _expand_problems(text, has_first, ref_count, has_last=False):
                             "fully_preserved from <Picture 1>")
     return problems
 
-def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count):
+def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
+                  voice_audio=True, sfx_audio=True):
     models = ensure_ollama()
     if model not in models:
         raise RuntimeError(f"モデル {model} がPCに無い。入っているもの: {', '.join(models)}")
@@ -486,6 +488,20 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count):
     inputs.append("last-frame image: provided (exact ending frame)"
                   if has_last else "last-frame image: none")
     inputs.append(f"reference images: {ref_count} (first = main character <Picture 1> with identity lock: same face, hair length, body proportions; later ones = outfit/accessory/prop roles in upload order; character visible from 0s)")
+    if voice_audio and sfx_audio:
+        inputs.append("audio: voice ON, sound effects ON - include natural dialogue/voice "
+                      "only if the idea asks for speech (keep any exact spoken line verbatim), "
+                      "plus scene-matched sound effects and ambient sound")
+    elif voice_audio:
+        inputs.append("audio: voice ON, sound effects OFF - dialogue/voice only; "
+                      "explicitly state no sound effects, no ambient noise and no music")
+    elif sfx_audio:
+        inputs.append("audio: voice OFF, sound effects ON - explicitly state no speech, "
+                      "no dialogue and no vocal sounds; only scene-matched sound effects "
+                      "and ambient sound, no music")
+    else:
+        inputs.append("audio: voice OFF, sound effects OFF - silent video; do not "
+                      "describe any dialogue, voice, sound effects, ambient sound or music")
     user = (f"Duration: {seconds} seconds. Frame size: {size}. "
             f"Inputs: {'; '.join(inputs)}.\n"
             f"User idea in Japanese or English (omitted subjects = the main character):\n{idea}")
@@ -525,7 +541,34 @@ IDENTITY_LOCK = (
     "must not morph into a different person, and age appearance must not change. "
     "Only the pose, expression and camera may change; identity never changes.")
 
-def build_v2v_prompt(user_prompt, char_descs, keep_audio):
+def audio_soundscape(voice_audio, sfx_audio):
+    """チェック状態ごとの overall_soundscape 文。"""
+    if voice_audio and sfx_audio:
+        return ("Natural synchronized dialogue/voice when the scene calls for speech, "
+                "plus scene-matched sound effects and ambient sound.")
+    if voice_audio:
+        return ("Clear synchronized dialogue/voice only. No sound effects, "
+                "no ambient noise and no music.")
+    if sfx_audio:
+        return ("No speech, no dialogue and no vocal sounds. Only scene-matched "
+                "sound effects and ambient sound. No music.")
+    return "Silent. No dialogue, no voice, no sound effects, no ambient sound, no music."
+
+def apply_audio_directive(prompt_text, voice_audio, sfx_audio):
+    """生成直前に音声/効果音チェックをプロンプトへ確定反映する。
+    6セクション形式なら overall_soundscape を差し替え、それ以外は末尾に付ける。"""
+    line = audio_soundscape(voice_audio, sfx_audio)
+    if "overall_soundscape:" in prompt_text:
+        out = re.sub(r"(?m)^overall_soundscape:.*$",
+                     "overall_soundscape: " + line, prompt_text, count=1)
+        if not (voice_audio and sfx_audio):
+            out = re.sub(r"(?m)^non_diegetic_music:.*$",
+                         "non_diegetic_music: N/A", out, count=1)
+        return out
+    return prompt_text + "\n\nAUDIO: " + line
+
+def build_v2v_prompt(user_prompt, char_descs, keep_audio,
+                     voice_audio=True, sfx_audio=True):
     """V2V動きトレース用6セクションprompt。char_descs[i]=<Picture i+1>の人物説明
     （元動画の誰と置き換えるか）。短文promptは元動画コピーに崩れるため必ず6セクション化。"""
     n = max(1, len(char_descs))
@@ -546,6 +589,9 @@ def build_v2v_prompt(user_prompt, char_descs, keep_audio):
                    "of the corresponding performer described above; do not swap, merge "
                    "or duplicate the subjects, and keep every subject distinct")
     extra = (user_prompt or "").strip()
+    # 元音声そのままは「元音声ON＋音声/効果音ともON」の時だけ。
+    # 片方オフなら元音声は使わず、選んだ音だけ生成する（分離できないため）。
+    keep_audio = bool(keep_audio and voice_audio and sfx_audio)
     audio_line = ("<Audio 1> (throughout [Shot 1]): original voice and ambient audio "
                   "fully_copy from <Audio 1>.\n" if keep_audio else "")
     return f"""subject_definitions:
@@ -561,7 +607,7 @@ retention_analysis:
 detailed_description:
 [Shot 1] One continuous shot matching the exact lens perspective, framing and camera movement of <Video 1>. {' '.join(f'<Subject {i+1}>' for i in range(n))} perform{'s' if n == 1 else ''} the exact movements, poses, gestures and timing of the corresponding performer{'s' if n > 1 else ''} in <Video 1>, in the same positions in the frame, with hair and clothing reacting naturally to each motion. Faces, hairstyles and outfits stay identical to the reference pictures in every frame; nobody changes into a different person. Background, shadows and depth remain consistent with <Video 1> throughout.
 
-overall_soundscape: {'Matches <Audio 1> verbatim with synchronized lip movement.' if keep_audio else 'Natural ambient sound matching the scene in <Video 1>.'}
+overall_soundscape: {'Matches <Audio 1> verbatim with synchronized lip movement.' if keep_audio else audio_soundscape(voice_audio, sfx_audio)}
 
 non_diegetic_music: N/A
 """
@@ -763,6 +809,15 @@ def run_job(job):
                             "the same point, and the same body proportions in every "
                             "frame; only outfit/accessories change, never the person.")
         job["log"].append("人物固定文を補ったにゃん（顔・髪の長さ・体型）")
+    voice_audio = job.get("voice_audio", True)
+    sfx_audio = job.get("sfx_audio", True)
+    if job.get("mode") != "v2v":
+        # V2Vは build_v2v_prompt 側で soundscape に反映済み
+        prompt_text = apply_audio_directive(prompt_text, voice_audio, sfx_audio)
+    job["log"].append(
+        f"音声設定: 音声={'ON' if voice_audio else 'OFF'} / "
+        f"効果音={'ON' if sfx_audio else 'OFF'}"
+        + ("（両方OFF=無音 --audio none）" if not voice_audio and not sfx_audio else ""))
     prompt_file = jdir / "prompt.txt"; prompt_file.write_text(prompt_text, encoding="utf-8")
     out = jdir / "output.mp4"
     job["status"] = "running"; job["started"] = time.time()
@@ -806,7 +861,9 @@ def run_job(job):
                 for ref in job.get("refs", []):
                     cmd += ["--ref", ref + ":0.92mp"]
                 cmd += ["--ref", job["guide_video"]]
-                audio = "forced" if job.get("keep_audio", True) else "generate"
+                audio = ("none" if not voice_audio and not sfx_audio else
+                         "forced" if job.get("keep_audio", True)
+                         and voice_audio and sfx_audio else "generate")
             elif mode in ("identity", "normal") and job.get("refs") and not job.get("first_frame") \
                     and not job.get("last_frame"):
                 # 人物固定の本命経路: FL2VAではなくRef2VAで参照条件付けする。
@@ -820,7 +877,8 @@ def run_job(job):
                 for ref in job.get("refs", []):
                     cmd += ["--ref", ref + ":max"]
                 cmd += ["--ref-tokens", "full"]
-                audio = "generate"
+                audio = ("none" if not voice_audio and not sfx_audio
+                         else "generate")
                 job["log"].append("人物固定モード（Ref2VA・参照1枚目=人物）")
             else:
                 cmd = [TELA_EXE, "render",
@@ -838,7 +896,8 @@ def run_job(job):
                     cmd += ["--ref", ref + (":max" if mode == "identity" else "")]
                 if mode == "identity" and job.get("refs"):
                     cmd += ["--ref-tokens", "full"]
-                audio = "generate"
+                audio = ("none" if not voice_audio and not sfx_audio
+                         else "generate")
             cmd += ["--size", job["size"], "--frames", str(job["frames"]),
                    "--seed", str(job["seed"]), "--audio", audio,
                    "--vram-budget", "8gb", "--preview", "off", "--offline",
@@ -1607,6 +1666,12 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   <div id="expandStatus" class="note"></div>
   <label>プロンプト（変換結果がここに入る。手で直してもOK）<span class="en">FINAL PROMPT</span></label>
   <textarea id="prompt" placeholder="Animate the first frame: ..."></textarea>
+  <label>音声<span class="en">AUDIO</span></label>
+  <div class="row" style="margin-top:2px">
+   <label style="font-weight:400"><input id="voiceAudio" type="checkbox" checked> 🎙 音声を入れる</label>
+   <label style="font-weight:400"><input id="sfxAudio" type="checkbox" checked> 🔊 効果音を入れる</label>
+  </div>
+  <div class="note" style="margin-top:2px">両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。</div>
   <div class="row">
    <div><label>サイズ<span class="en">SIZE</span></label>
     <select id="size"><option>1024x576</option><option>1280x704</option><option>768x768</option><option>576x1024</option></select></div>
@@ -1649,7 +1714,7 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   生成中でも「➕ キューに追加」で次のジョブを投入でき、順番に自動実行されるにゃん（待ち最大20件、待ちジョブは取り消し可）。ComfyUIや別のtelaが生成中の間は、順番が来ても終わるまで待ってから開始するにゃん🐾</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v21 RANDOM BLINK+LIP · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v22 AUDIO CHECKS · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -1732,6 +1797,10 @@ const EN_MAP=[
  ["🎬 V2V動きトレース（1番目=動き元動画、2番目以降=キャラ画像で置換）","🎬 V2V motion trace (1st = source video, rest = replacement characters)"],
  ["1番目：動き元の動画","1st: source motion video"],["2番目以降：キャラ画像（最大8枚）","2nd onward: character images (max 8)"],
  ["元動画の音声をそのまま使う","Keep the source video audio"],
+ ["🎙 音声を入れる","🎙 Include voice"],["🔊 効果音を入れる","🔊 Include sound effects"],
+ ["両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。",
+  "Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated."],
+ ["音声","Audio"],
  ["キャラ説明欄に「元動画の誰と置き換えるか」を書くにゃん（例：","In each character description, write who in the source video they replace (e.g. "],
  ["）。左右だけより服・髪の説明を足すと取り違えが減るにゃん。プロンプト欄は空でもOK。秒数は元動画に合わせるにゃん。",
   "). Adding clothing/hair details beyond left/right reduces mix-ups. The prompt may be left empty. Duration follows the source video."],
@@ -1837,6 +1906,8 @@ const TRANS={"zh-CN":[["First/last frames + reference images + a prompt — tela
 const LANGS=["ja","en","zh-CN","zh-TW","ko","es","fr","de","pt-BR","ru","ar","hi"];
 const EN_SORTED=[...EN_MAP].sort((a,b)=>b[0].length-a[0].length);
 const TRANS_EXTRA={"zh-CN": [["📁 Browse", "📁 选择"], ["Choose save folder", "选择保存文件夹"], ["⬆ Up", "⬆ 上一级"], ["💽 Drives", "💽 驱动器"], ["Cancel", "取消"], ["Select this folder", "选择此文件夹"], ["No folders", "没有文件夹"], ["Cannot open folder", "无法打开文件夹"]], "zh-TW": [["📁 Browse", "📁 選擇"], ["Choose save folder", "選擇儲存資料夾"], ["⬆ Up", "⬆ 上一層"], ["💽 Drives", "💽 磁碟機"], ["Cancel", "取消"], ["Select this folder", "選擇此資料夾"], ["No folders", "沒有資料夾"], ["Cannot open folder", "無法開啟資料夾"]], "ko": [["📁 Browse", "📁 선택"], ["Choose save folder", "저장 폴더 선택"], ["⬆ Up", "⬆ 위로"], ["💽 Drives", "💽 드라이브"], ["Cancel", "취소"], ["Select this folder", "이 폴더 선택"], ["No folders", "폴더 없음"], ["Cannot open folder", "폴더를 열 수 없음"]], "es": [["📁 Browse", "📁 Examinar"], ["Choose save folder", "Elegir carpeta de guardado"], ["⬆ Up", "⬆ Subir"], ["💽 Drives", "💽 Unidades"], ["Cancel", "Cancelar"], ["Select this folder", "Seleccionar esta carpeta"], ["No folders", "Sin carpetas"], ["Cannot open folder", "No se puede abrir la carpeta"]], "fr": [["📁 Browse", "📁 Parcourir"], ["Choose save folder", "Choisir le dossier d’enregistrement"], ["⬆ Up", "⬆ Parent"], ["💽 Drives", "💽 Lecteurs"], ["Cancel", "Annuler"], ["Select this folder", "Sélectionner ce dossier"], ["No folders", "Aucun dossier"], ["Cannot open folder", "Impossible d’ouvrir le dossier"]], "de": [["📁 Browse", "📁 Durchsuchen"], ["Choose save folder", "Speicherordner wählen"], ["⬆ Up", "⬆ Nach oben"], ["💽 Drives", "💽 Laufwerke"], ["Cancel", "Abbrechen"], ["Select this folder", "Diesen Ordner wählen"], ["No folders", "Keine Ordner"], ["Cannot open folder", "Ordner kann nicht geöffnet werden"]], "pt-BR": [["📁 Browse", "📁 Procurar"], ["Choose save folder", "Escolher pasta de salvamento"], ["⬆ Up", "⬆ Subir"], ["💽 Drives", "💽 Unidades"], ["Cancel", "Cancelar"], ["Select this folder", "Selecionar esta pasta"], ["No folders", "Sem pastas"], ["Cannot open folder", "Não foi possível abrir a pasta"]], "ru": [["📁 Browse", "📁 Обзор"], ["Choose save folder", "Выбрать папку сохранения"], ["⬆ Up", "⬆ Вверх"], ["💽 Drives", "💽 Диски"], ["Cancel", "Отмена"], ["Select this folder", "Выбрать эту папку"], ["No folders", "Нет папок"], ["Cannot open folder", "Не удаётся открыть папку"]], "ar": [["📁 Browse", "📁 تصفح"], ["Choose save folder", "اختيار مجلد الحفظ"], ["⬆ Up", "⬆ لأعلى"], ["💽 Drives", "💽 محركات الأقراص"], ["Cancel", "إلغاء"], ["Select this folder", "اختيار هذا المجلد"], ["No folders", "لا توجد مجلدات"], ["Cannot open folder", "تعذر فتح المجلد"]], "hi": [["📁 Browse", "📁 चुनें"], ["Choose save folder", "सहेजने का फ़ोल्डर चुनें"], ["⬆ Up", "⬆ ऊपर"], ["💽 Drives", "💽 ड्राइव"], ["Cancel", "रद्द करें"], ["Select this folder", "यह फ़ोल्डर चुनें"], ["No folders", "कोई फ़ोल्डर नहीं"], ["Cannot open folder", "फ़ोल्डर नहीं खोल सके"]]};
+const TRANS_AUDIO={"zh-CN": [["🎙 Include voice", "🎙 加入语音"], ["🔊 Include sound effects", "🔊 加入音效"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "两者都关＝无声。也可以只选语音或只选音效。V2V 时关掉其中一项将不复用源音频，只生成所选声音。"], ["Audio", "音频"]], "zh-TW": [["🎙 Include voice", "🎙 加入語音"], ["🔊 Include sound effects", "🔊 加入音效"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "兩者都關＝無聲。也可以只選語音或只選音效。V2V 時關掉其中一項將不複用來源音訊，只生成所選聲音。"], ["Audio", "音訊"]], "ko": [["🎙 Include voice", "🎙 음성 넣기"], ["🔊 Include sound effects", "🔊 효과음 넣기"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "둘 다 끄면 무음입니다. 음성만/효과음만도 선택할 수 있습니다. V2V에서 하나를 끄면 원본 오디오를 재사용하지 않고 선택한 소리만 생성합니다."], ["Audio", "오디오"]], "es": [["🎙 Include voice", "🎙 Incluir voz"], ["🔊 Include sound effects", "🔊 Incluir efectos de sonido"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Ambos desactivados = silencio. También puedes elegir solo voz o solo efectos. En V2V con uno desactivado, el audio original no se reutiliza: solo se genera el sonido seleccionado."], ["Audio", "Audio"]], "fr": [["🎙 Include voice", "🎙 Inclure la voix"], ["🔊 Include sound effects", "🔊 Inclure les effets sonores"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Les deux désactivés = silence. Voix seule ou effets seuls sont aussi possibles. En V2V avec l’un désactivé, l’audio source n’est pas réutilisé : seul le son sélectionné est généré."], ["Audio", "Audio"]], "de": [["🎙 Include voice", "🎙 Stimme einfügen"], ["🔊 Include sound effects", "🔊 Soundeffekte einfügen"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Beides aus = stumm. Nur Stimme oder nur Soundeffekte geht auch. Bei V2V mit einer Option aus wird der Originalton nicht wiederverwendet – nur der gewählte Ton wird erzeugt."], ["Audio", "Audio"]], "pt-BR": [["🎙 Include voice", "🎙 Incluir voz"], ["🔊 Include sound effects", "🔊 Incluir efeitos sonoros"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Ambos desligados = silêncio. Só voz ou só efeitos também funciona. No V2V com um desligado, o áudio original não é reutilizado — só o som selecionado é gerado."], ["Audio", "Áudio"]], "ru": [["🎙 Include voice", "🎙 Добавить голос"], ["🔊 Include sound effects", "🔊 Добавить звуковые эффекты"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "Оба выключены = тишина. Можно выбрать только голос или только эффекты. В V2V при одном выключенном исходный звук не используется — генерируется только выбранный звук."], ["Audio", "Аудио"]], "ar": [["🎙 Include voice", "🎙 تضمين الصوت"], ["🔊 Include sound effects", "🔊 تضمين المؤثرات الصوتية"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "إيقاف كليهما = صامت. يمكن اختيار الصوت فقط أو المؤثرات فقط. في V2V عند إيقاف أحدهما لا يُعاد استخدام الصوت الأصلي، بل يُولَّد الصوت المحدد فقط."], ["Audio", "الصوت"]], "hi": [["🎙 Include voice", "🎙 आवाज़ शामिल करें"], ["🔊 Include sound effects", "🔊 ध्वनि प्रभाव शामिल करें"], ["Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated.", "दोनों बंद = मौन। केवल आवाज़ या केवल ध्वनि प्रभाव भी चुन सकते हैं। V2V में एक बंद होने पर मूल ऑडियो दोबारा उपयोग नहीं होता — केवल चुनी हुई ध्वनि बनती है।"], ["Audio", "ऑडियो"]]};
+for(const k in TRANS_AUDIO){TRANS[k]=(TRANS[k]||[]).concat(TRANS_AUDIO[k])}
 for(const k in TRANS_EXTRA){TRANS[k]=(TRANS[k]||[]).concat(TRANS_EXTRA[k])}
 const TRANS_SORTED={};for(const k in TRANS)TRANS_SORTED[k]=[...TRANS[k]].sort((a,b)=>b[0].length-a[0].length);
 function localize(t){let x=String(t??"");
@@ -2060,6 +2131,10 @@ $("dirSelect").onclick=()=>{const p=($("dirPath").value.trim()||dirCurrent);
  if(!p)return;loadDirs(p).then(()=>{if(dirCurrent){$("saveDir").value=dirCurrent;
   localStorage.setItem("telaSaveDir",dirCurrent);$("dirPicker").classList.remove("open");}});};
 
+$("voiceAudio").checked=localStorage.getItem("telaVoiceAudio")!=="0";
+$("sfxAudio").checked=localStorage.getItem("telaSfxAudio")!=="0";
+$("voiceAudio").addEventListener("change",()=>localStorage.setItem("telaVoiceAudio",$("voiceAudio").checked?"1":"0"));
+$("sfxAudio").addEventListener("change",()=>localStorage.setItem("telaSfxAudio",$("sfxAudio").checked?"1":"0"));
 $("upScale").value=localStorage.getItem("telaUpScale")||"2";
 $("upScale").addEventListener("change",()=>localStorage.setItem("telaUpScale",$("upScale").value));
 $("model").value=localStorage.getItem("telaModel")||"";
@@ -2083,7 +2158,8 @@ $("expand").onclick=async()=>{
    body:JSON.stringify({key:$("key").value,idea:($("mode").value==="identity"?"":"")+$("idea").value,model:$("model").value,
     seconds:parseFloat($("seconds").value)||5.2,size:$("size").value,
     has_first:!!$("img").files[0],has_last:!!$("last").files[0],
-    ref_count:Math.min(8,$("refs").files.length)})});
+    ref_count:Math.min(8,$("refs").files.length),
+    voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked})});
   const j=await r.json();
   if(!r.ok)throw new Error(j.error||r.status);
   $("prompt").value=j.prompt;
@@ -2138,6 +2214,8 @@ fd.append("keep_audio",$("keepAudio").checked?"1":"0");
 }else{
 [...$("refs").files].slice(0,8).forEach(f=>fd.append("refs",f));
 }
+fd.append("voice_audio",$("voiceAudio").checked?"1":"0");
+fd.append("sfx_audio",$("sfxAudio").checked?"1":"0");
 fd.append("mode",$("mode").value);
  fd.append("save_dir",$("saveDir").value.trim());
  fd.append("prompt",$("prompt").value);
@@ -2438,7 +2516,9 @@ class H(BaseHTTPRequestHandler):
                 prompt, elapsed = expand_prompt(
                     idea, seconds, size, model,
                     bool(body.get("has_first")), bool(body.get("has_last")),
-                    max(0, min(8, int(body.get("ref_count") or 0))))
+                    max(0, min(8, int(body.get("ref_count") or 0))),
+                    bool(body.get("voice_audio", True)),
+                    bool(body.get("sfx_audio", True)))
             except Exception as e:
                 self.send_json({"error": str(e)}, 502); return
             finally:
@@ -2501,6 +2581,7 @@ class H(BaseHTTPRequestHandler):
                    "last_frame": None, "refs": [], "images": [],
                    "mode": "upscale", "guide_video": None,
                    "char_descs": [], "keep_audio": True,
+                   "voice_audio": True, "sfx_audio": True,
                    "save_dir": save_dir, "upscale_scale": scale,
                    "upscale_src": src_name, "out_ext": None,
                    "saved_path": None}
@@ -2536,6 +2617,8 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"error": "V2Vは2番目以降にキャラ画像が1枚以上要るにゃん"}, 400); return
         char_descs = [form.getfirst(f"char_desc_{i}", "") for i in range(1, len(refs) + 1)]
         keep_audio = form.getfirst("keep_audio", "1") != "0"
+        voice_audio = form.getfirst("voice_audio", "1") != "0"
+        sfx_audio = form.getfirst("sfx_audio", "1") != "0"
         images, first_name, last_name, ref_names = [], None, None, []
         def add(f, stem):
             data = f["data"]
@@ -2582,11 +2665,13 @@ class H(BaseHTTPRequestHandler):
                "refs": ref_names, "images": [],
                "mode": mode, "guide_video": guide_name,
                "char_descs": char_descs, "keep_audio": keep_audio,
+               "voice_audio": voice_audio, "sfx_audio": sfx_audio,
                "save_dir": save_dir, "out_ext": None, "saved_path": None}
         if mode == "identity":
             job["prompt"] = prompt + IDENTITY_LOCK
         elif mode == "v2v":
-            job["prompt"] = build_v2v_prompt(prompt, char_descs, keep_audio)
+            job["prompt"] = build_v2v_prompt(prompt, char_descs, keep_audio,
+                                             voice_audio, sfx_audio)
         # 画像とメタを先に保存（サーバー再起動でも待ちジョブを復元できる）
         jdir = JOBS_DIR / jid; jdir.mkdir(parents=True, exist_ok=True)
         for name, data in images:

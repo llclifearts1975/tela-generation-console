@@ -100,6 +100,22 @@ H3-Image／Ideogram／長尺連結など広い範囲をカバーしています�
 - シードを固定すると、プロンプトを少し変えた比較がしやすくなります。
   変えると同じ指示でも別の当たりが出ます。
 
+### 音声・効果音チェック
+
+プロンプト欄の下に「🎙 音声を入れる」「🔊 効果音を入れる」の
+チェックがあります（既定は両方オン、選択はブラウザに保存）。
+
+- 両方オン：セリフ／声＋効果音・環境音を生成します
+- 音声のみ：声だけ。効果音・環境音・音楽は入れません
+- 効果音のみ：セリフ・声なし。効果音・環境音だけ生成します
+- 両方オフ：無音（`--audio none` で音声トラック自体を作りません）
+
+V2Vで「元動画の音声をそのまま使う」がオンでも、片方をオフにすると
+元音声はそのまま使わず、選んだ音だけを生成します（声と効果音は
+元トラックから分離できないため）。両方オン＋元音声オンの時だけ
+元音声をそのまま使います。チェック状態は日本語指示→プロンプト変換
+にも反映されます。
+
 ### 日本語指示→英語プロンプト変換（Ollama、任意）
 
 「メイド喫茶で笑顔で手を振って、最後にウインク。カメラはゆっくり寄る」
@@ -267,12 +283,29 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 - みおのキャラクター画像（アイコン・背景・表情差分）: MITの対象外です。
   権利は作者に帰属します。再配布・商用利用は作者の許可が必要です（[ASSETS.md](ASSETS.md)）。
   キャラなしで使いたい場合はテーマをサイバー／明るいシンプル／パステル／黒系に切り替えてください。
-- tela本体: BUSL-1.1。総財務（売上・累計調達・年間予算の最大値）100万ドル未満の
-  個人・法人は本番利用無料。それ以上、またはホスト型推論APIとして提供する場合は
-  商用ライセンスが必要です。2030-12-07にApache-2.0へ移行します。
-  「Tela」の名称・ロゴは公式（sfumato-ai）のものです。
+- tela本体: BUSL-1.1（ライセンサー: ScrapeGraphAI Inc. d/b/a Sfumato AI）。
+  非本番利用は可能で、商用ライセンスなしの本番利用は、個人の私的・非商用利用、
+  認定学術・非営利研究機関の非商用研究・教育、または総財務（直近12ヶ月の総売上・
+  累計外部調達額・年間運営予算の最大値、関連会社合算）100万米ドル未満の個人・法人に
+  認められます。総財務100万米ドル以上の第三者向けホワイトラベル／マネージド
+  ホスティングや、公式と直接競合する単体の汎用ホスト型推論API提供は対象外で、
+  商用ライセンスが必要です（利用中に100万米ドルに達した場合は60日間の猶予あり）。
+  このリリースのChange Dateは2030-12-07で、以降そのバージョンはApache-2.0に
+  なります。「Tela」の名称・ロゴ等の商標権は付与されず、公式（Sfumato AI）の
+  ものです。本プロジェクトは互換性説明のためにのみ名称を使い、提携・承認関係は
+  ありません。tela本体は同梱・再配布していないため、公式配布元から
+  [公式LICENSE](https://github.com/sfumato-ai/tela/blob/main/LICENSE)と一緒に
+  取得してください。商用ライセンスの案内は
+  [ENTERPRISE.md](https://github.com/sfumato-ai/tela/blob/main/ENTERPRISE.md)
+  （enterprise@scrapegraphai.com）です。
 - Real-CUGAN: MIT（Copyright (c) 2019 nihui）。同梱せず公式リリースへ誘導しています。
-- モデル重み・LoRA・LLMはそれぞれのライセンスに従ってください。同梱していません。
+- ffmpeg／Ollama: 同梱していません。利用者が導入したものを呼び出すだけです。
+  ffmpegはLGPL-2.1以降（GPLコンポーネント入りビルドあり）、Ollamaと各LLMは
+  それぞれのライセンスに従ってください。
+- モデル重み・LoRA・LLMは同梱しておらず、telaのライセンス対象でもありません。
+  それぞれの上流ライセンスに従ってください。特に商用・収益化利用の前に確認を。
+- 第三者ライセンスのまとめは [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+  上記は要約で法的助言ではなく、各公式ライセンス文が優先します。
 
 ---
 
@@ -362,6 +395,24 @@ official tela CLI, or ComfyUI nodes.
   time and more breakup / identity-drift risk near the end. Find a good
   ~5 s take first, then extend.
 - A fixed seed makes prompt tweaks comparable; changing it draws a new take.
+
+### Voice / sound-effects checkboxes
+
+Under the prompt box there are “🎙 Include voice” and
+“🔊 Include sound effects” checkboxes (both on by default;
+your choice is saved in the browser).
+
+- Both on: dialogue/voice plus sound effects and ambient sound
+- Voice only: voice only — no effects, ambient noise or music
+- Sound effects only: no speech or vocal sounds, effects/ambient only
+- Both off: silent (`--audio none`, no audio track at all)
+
+In V2V, even with “Keep the source video audio” on, turning one
+checkbox off stops reusing the source track and generates only the
+selected sound (voice and effects cannot be separated from the
+source track). The source audio is reused verbatim only when both
+checkboxes and keep-source-audio are on. The checkbox state also
+feeds the Japanese-idea → prompt conversion.
 
 ### Japanese idea → English prompt (Ollama, optional)
 
@@ -492,8 +543,31 @@ ComfyUI does not need to be installed — you only need the model files
 - Mio character images (icon / background / expressions): **not** MIT.
   All rights reserved by the author; see [ASSETS.md](ASSETS.md).
   Use a non-character theme if you don't want the character.
-- tela itself: BUSL-1.1 (free production use under USD 1M total finance;
-  commercial license otherwise / for hosted inference APIs; Apache-2.0 from 2030-12-07).
-  The "Tela" name and logo belong to sfumato-ai.
+- tela itself: BUSL-1.1 (licensor: ScrapeGraphAI Inc. d/b/a Sfumato AI).
+  Non-production use is permitted. Production use without a commercial
+  license is permitted for personal/non-commercial individuals,
+  accredited academic / non-profit research, or individuals/entities
+  with Total Finances (highest of TTM gross revenue, cumulative external
+  funding, or annual operating budget, affiliates consolidated) strictly
+  under USD 1M. White-label / managed hosting for a >= USD 1M third party
+  and standalone general-purpose hosted inference APIs competing with the
+  licensor are excluded and need a commercial license (60-day grace period
+  if you grow past USD 1M during authorized use). Change Date for this
+  release is 2030-12-07, after which that version becomes Apache-2.0.
+  No trademark/logo rights are granted; "Tela" and related marks belong
+  to Sfumato AI. This project uses the name only to describe
+  compatibility and is not affiliated with or endorsed by Sfumato AI.
+  tela is not bundled or redistributed here; obtain it with its
+  [official LICENSE](https://github.com/sfumato-ai/tela/blob/main/LICENSE).
+  Commercial licensing: [ENTERPRISE.md](https://github.com/sfumato-ai/tela/blob/main/ENTERPRISE.md)
+  (enterprise@scrapegraphai.com).
 - Real-CUGAN: MIT (Copyright (c) 2019 nihui), not bundled.
-- Model weights, LoRAs and LLMs follow their own licenses; not bundled.
+- ffmpeg / Ollama: not bundled; the UI only calls user-installed copies.
+  ffmpeg is LGPL-2.1-or-later (some builds include GPL components);
+  Ollama and each LLM follow their own licenses.
+- Model weights, LoRAs and LLMs are not bundled and are not covered by
+  the tela license; follow each upstream license, especially before
+  commercial or monetized use.
+- See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full
+  third-party summary. The above is a summary, not legal advice; each
+  official license text prevails.
