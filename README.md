@@ -8,7 +8,7 @@
 
 tela（MiniMax H3）用のローカル動画生成コンソールです。ComfyUIのノードを
 繋いだり、エージェントに最適化させたりするのが面倒な人向けに、
-「最初／最後フレーム＋参照画像＋プロンプト」を入れるだけで生成できる
+「IN／OUTフレーム＋参照画像＋プロンプト」を入れるだけで生成できる
 ブラウザUIを用意しました。
 
 ![Tela Generation Console メイン画面](docs/screenshot_main.jpg)
@@ -32,7 +32,7 @@ CLIフラグやHTTPサーバーから決定的に呼べるのが公式の売り�
 「ノード配線は面倒だけど、コマンドも面倒」という人には入口がありません。
 このコンソールはその間を埋めるもので、やることは単純です。
 
-1. **01 Input**：モードを選び、最初／最後フレームと参照画像を入れる
+1. **01 Input**：モードを選び、IN／OUTフレームと参照画像を入れる
 2. **02 Prompt**：簡単な日本語の指示を書く（任意でOllamaが英語プロンプト化）、
    または英語プロンプトを直接書く。サイズ・秒数・シードを決める
 3. **03 Output & Queue**：「Generate」でキューへ投入し、完成カードで
@@ -72,9 +72,9 @@ H3-Image／Ideogram／長尺連結など広い範囲をカバーしています�
 
 ### 3つのモードの使い分け
 
-- **通常（最初／最後フレーム＋参照画像）**
-  最初フレームを入れると「その絵が動き出す」生成になります。
-  最後フレームも入れると、最初→最後の変化へ向かう動きになります
+- **通常（IN／OUTフレーム＋参照画像）**
+  INフレームを入れると「その絵が動き出す」生成になります。
+  OUTフレームも入れると、IN→OUTの変化へ向かう動きになります
   （FL2VA）。参照画像は見た目の補助で、1枚目が主役キャラ
   （顔・髪の長さ・体型を維持）、2枚目以降は衣装・小物・背景の役割です。
   フレームなし・プロンプトだけでも生成できます。
@@ -116,19 +116,16 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 元音声をそのまま使います。チェック状態は日本語指示→プロンプト変換
 にも反映されます。
 
-### シネマモード：カメラ・効果指定チェック（v26）
+### シネマモード：カメラ・効果指定チェック（v37）
 
-プロンプト欄の下の「🎬 シネマモード」をONにすると「🎥 カメラ指定」が現れます（普段はOFFで非表示、状態はブラウザに保存）。OFFの間は選択が残っていてもプロンプトへ組み込みません。ショットサイズ、
+プロンプト欄の下の「🎬 シネマモード」をONにすると、昔のブラウン管（CRT）の電源ONのように中央の点から横一本線が膨らんで「🎥 カメラ指定」が現れます（蛍光体グロー・フリッカー・走査線・湾曲ビネット付き。OFFでは横線へ潰れて点で消えます。動きを減らす設定の環境では即時開閉）（普段はOFFで非表示、状態はブラウザに保存）。OFFの間は選択が残っていてもプロンプトへ組み込みません。ショットサイズ、
 カメラアングル、カメラワーク、レンズ・被写界深度（魚眼・超広角・チルトシフト含む）、構図、照明・質感、
 質感（フィルムグレイン／アナモルフィックレンズフレア／モノクロ等）、
 時間・空気（スローモーション／雨／ネオン照明等）、
 特殊効果（マッチカット／タイムラプス／赤外線風等）の
-9カテゴリ・全93択を、各項目の小さなSVG図解（人物フレーミング／カメラ位置／矢印／レンズ・構図・照明の模式図、外部画像なし）を見ながらチェックで選ぶだけで、選択した英語用語
-（例：`medium close-up`, `low angle`, `slow dolly-in`）が
-`CAMERA:` 行として生成プロンプトへ自動で組み込まれます。
+9カテゴリ・全98択を、各項目横の大きなマネキン画像／アニメーションGIF（112px）を見ながらチェックで選ぶだけで、選択内容が具体的な撮影指示として生成プロンプトへ自動で組み込まれます。ショットサイズは複数選択でき、選択順に被写体サイズが遷移します（例：全身遠景→商品アップ→指先ドアップ→目ドアップ）。照明も複数選択でき、逆光＋リムライトのような同時指定に対応します。
 
-- カメラ系は各カテゴリ1つまで（カメラワークは複数可）。効果系
-  （質感・時間/空気・特殊効果）は複数可。もう一度押すと解除、
+- ショットサイズ・カメラワーク・照明・効果系は複数可（ショットサイズは選択順に遷移）。その他のカメラ系は各カテゴリ1つまで。もう一度押すと解除、
   「クリア」で全解除。選択はブラウザに保存されます
 - 選んだ効果だけに開始秒／終了秒と強さ（弱め／普通／強め）の入力欄が
   現れます。空欄は全編（`throughout`）です。例：
@@ -167,7 +164,8 @@ GPUを生成側へ明け渡します。Ollamaが無くても、英語プロン�
   （生成はサーバー側で管理しています）。過去ジョブは新しい5件だけ表示し、
   それより古い分は折り畳まれます（ボタンで展開できます）。サーバーを再起動すると
   投入ジョブ（履歴・キュー）はクリアされます。保存先フォルダへコピー済みの
-  完成ファイルは残ります。
+  完成ファイルは残ります。完成した動画／画像はOUTPUT MONITORに自動表示され
+  （最新完成を自動で切り替え）、完了ジョブカードを押すとモニター表示を切り替えられます。
 - ComfyUIや別のtelaが生成中の間は、順番が来ても待機してから開始し、
   GPUの取り合いによる極端な遅延を避けます。左下のシステムグラフで
   GPU使用率・VRAM・温度と、直近約2分の推移を確認できます。
@@ -232,7 +230,7 @@ NVENC再エンコードまで成功。アップスケールは解像度を上げ
 
 ### できること
 
-- 最初フレーム／最後フレーム（任意）＋参照画像 最大8枚＋参照動画1本（V2V動きトレース）
+- INフレーム／OUTフレーム（任意）＋参照画像 最大8枚＋参照動画1本（V2V動きトレース）
 - 1〜30秒指定（24fps換算。長いほどGPU時間と破綻リスクが増えます）
 - 人物固定モード（参照1枚目で顔・髪・体型を固定）
 - 生成キュー（待ち最大20件、FIFO。過去ジョブは新しい5件表示＋古い分は折り畳み、サーバー再起動で履歴・キューをクリア）
@@ -346,7 +344,7 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 
 A local video-generation console for tela (MiniMax H3). For people who find
 wiring ComfyUI nodes — or having an agent optimize them — too much hassle:
-just drop in first/last frames, reference images and a prompt, and generate.
+just drop in IN/OUT frames, reference images and a prompt, and generate.
 
 ![Tela Generation Console main screen](docs/screenshot_main.jpg)
 
@@ -367,7 +365,7 @@ A100 is unsupported), and it is beta software until v1.0.0, so flags may change.
 The CLI still asks you to remember flags, weight filenames and reference
 syntax. This console fills that gap with four panels:
 
-1. **01 Input** — pick a mode, add first/last frames and reference images
+1. **01 Input** — pick a mode, add IN/OUT frames and reference images
 2. **02 Prompt** — write a simple idea (optionally converted to a detailed
    English prompt by a local Ollama LLM) or write the English prompt
    directly; set size, duration and seed
@@ -406,8 +404,8 @@ official tela CLI, or ComfyUI nodes.
 
 ### The three modes
 
-- **Normal (first/last frame + references)** — a first frame makes "this
-  image starts moving"; adding a last frame steers the motion toward that
+- **Normal (IN/OUT frame + references)** — an IN frame makes "this
+  image starts moving"; adding an OUT frame steers the motion toward that
   ending (FL2VA). Reference #1 is the main character (face, hair length and
   body kept); #2 onward are outfit / props / background. Prompt-only works too.
 - **Identity lock** — strongly fixes face, hair and body from reference #1,
@@ -447,10 +445,10 @@ source track). The source audio is reused verbatim only when both
 checkboxes and keep-source-audio are on. The checkbox state also
 feeds the Japanese-idea → prompt conversion.
 
-### Cinema mode: camera & effect picker (v26)
+### Cinema mode: camera & effect picker (v37)
 
-Turn on “🎬 Cinema mode” under the prompt box to reveal the “🎥 Camera” section (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 93 checkbox
-choices, each with a small inline SVG diagram (no external images),
+Turn on “🎬 Cinema mode” under the prompt box and the “🎥 Camera” section powers on like an old CRT: a centre dot blooms into a horizontal phosphor line, expands vertically with flicker, scanlines and a curved vignette, then settles (turning off collapses it back to a line and a dot; reduced-motion environments get instant open/close) (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 98 checkbox
+choices, each with a large 112px mannequin thumbnail or animated GIF,
 across nine categories — shot size, camera angle, camera movement,
 lens / depth of field (incl. fisheye, ultra-wide, tilt-shift),
 composition, lighting / look, texture (film grain, anamorphic lens
@@ -459,8 +457,11 @@ neon lighting, …), and special effects (match cut, time-lapse,
 infrared look, …). Checked terms are added to the prompt as
 `CAMERA:` / `EFFECTS:` lines.
 
-- Camera categories allow one choice each (movement allows multiple);
-  effect categories allow multiple. Click again to clear one, or use
+- Shot size, movement, lighting and effect categories allow multiple
+  choices (shot sizes transition in selection order, e.g. extreme wide
+  → product close-up → fingertip extreme close-up → eye extreme
+  close-up; backlight + rim light can be combined). Other camera
+  categories allow one choice each. Click again to clear one, or use
   “Clear” for all. Choices are saved in the browser
 - Only selected effects show start/end second and strength
   (subtle / moderate / strong) inputs; blank means throughout, e.g.
@@ -496,7 +497,9 @@ who; and add on-screen text/logos in post rather than in generation.
   generation (the server owns the jobs). Only the 5 newest past jobs are
   shown; older ones are folded away (expandable via button). Restarting
   the server clears submitted jobs (history & queue); finished files
-  already copied to the save folder remain.
+  already copied to the save folder remain. Finished videos/images appear
+  in the OUTPUT MONITOR automatically (switching to the newest completion);
+  click a finished job card to show it in the monitor instead.
 - If ComfyUI or another tela is busy, your job waits its turn instead of
   fighting for the GPU. The system panel shows GPU / VRAM / temperature
   with roughly the last two minutes of history.
@@ -559,7 +562,7 @@ itself is Python standard library only, but other OSes are unverified.
 
 ### Features
 
-- First/last frame (optional) + up to 8 reference images + 1 reference video (V2V motion trace)
+- IN/OUT frame (optional) + up to 8 reference images + 1 reference video (V2V motion trace)
 - 1–30 s duration (24 fps; longer = more GPU time and breakup risk)
 - Identity-lock mode (face / hair / body fixed from reference #1)
 - Job queue (max 20 waiting, FIFO; past jobs show newest 5 with older ones folded, restart clears history & queue)
