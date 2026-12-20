@@ -168,9 +168,7 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 **人物強化モードで作った動画なら、人物強化と人物参照画像を自動で
 引き継ぎ**、「人物強化を引き継ぎました」と表示されます。内部指示は
 「最後のフレーム＝ポーズ・背景・カメラ位置、参照画像＝顔・髪・衣装」と
-役割分担します。入力欄の「🔗 続きも人物固定で繋ぐ」をONにすると、
-完成後に延長ボタンが目立つ形になります（入口は2つ、中身は同じ延長
-エンジンです）。
+役割分担します。延長は出力・キュー側の延長パネルから行います。続きでも同じ人物・同じ参照画像を使います。
 
 - **繰り返し回数**を指定すると、その回数だけ自動で区間を生成し、
   「最後に1本へ結合」がONなら自動で1本のmp4へ結合して書き出します
@@ -182,8 +180,13 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 - **継ぎ目QCスコア**が区間ごとに表示されます（前区間末尾と次区間冒頭の
   フレーム差分・色味差・エッジ比、区間内の通常の動き量で補正）。
   70点未満の区間だけ「作り直し推奨」が出ます
-- 「🎞 絵コンテのカットを区間プロンプトにする」をONにすると、絵コンテの
-  各カット説明がそのまま延長区間のプロンプト列になります
+- 「🎞 絵コンテのカットを区間プロンプトにする（セリフも区間へ入る）」を
+  ONにすると、絵コンテの各カット説明がそのまま延長区間のプロンプト列に
+  なります。各カットのセリフ（話者・声の説明・開始秒）も対応する区間へ
+  公式形式 `The ... (S1) says: <d>[Japanese] セリフ</d>` で確定挿入され、
+  本文はOllama変換で改変されません。セリフ空欄のカットは喋らず、
+  セリフがある場合は音声が自動でONになります。区間セリフはプロジェクト
+  保存レポートの延長表にも記録されます
   （絵コンテ＋延長＋区間リテイク＋自動結合の一連の流れ）
 - プロジェクト保存レポートにも区間構成・各区間プロンプト・引き継ぎ設定・
   継ぎ目QCが記録されます
@@ -570,9 +573,7 @@ choices, duration and voice/SFX settings carry over. **If the source was
 made in identity-lock mode, identity lock and the character references carry
 over automatically** (“Identity lock carried over” is shown). Internally the
 roles are split: last frame = pose / background / camera position,
-references = face / hair / outfit. Turning on “🔗 Keep identity locked when
-continuing” in the input panel makes the extend button stand out after
-completion (two entrances, one extend engine).
+references = face / hair / outfit. Extending is done from the extend panel in the Output / Queue area. The continuation uses the same person and the same reference images.
 
 - Set **Repeat** to generate that many segments automatically; with
   “Join into one video at the end” ON they are joined into a single mp4
@@ -775,3 +776,48 @@ ComfyUI does not need to be installed — you only need the model files
 - See [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the full
   third-party summary. The above is a summary, not legal advice; each
   official license text prevails.
+
+## v61 EXTEND EXTERNAL SOURCE + REF ACCUMULATE (2026-12-20)
+
+- 延長パネルに外部動画素材のドラッグ＆ドロップ入口を追加。Telaで
+  生成していない動画（mp4 / webm / mov / mkv / m4v）でも、ドロップ
+  またはクリック選択で延長元として登録され、OUTPUT MONITORに表示
+  されます。尺・解像度を表示し、読めない形式はエラーになります。
+  最後の安定フレームから「次の動き」プロンプト・繰り返し・シード・
+  自動結合で続きを生成でき、区間タイムライン・継ぎ目QC・結合は
+  既存延長と同じ経路です。01側の参照画像・人物強化設定があれば
+  引き継ぎ、参照なしでも延長できます。プロジェクト記録には
+  外部素材であること（ファイル名・尺・解像度）が残ります。
+- 参照画像（最大8枚）とV2Vキャラ画像は、1枚ずつ追加ドラッグ／
+  選択で積み上がるようになりました（最大8枚、サムネイルに枚数
+  表示、×ボタンで個別削除）。
+- 延長行（繰り返し・シード・自動結合）の文字重なりを修正し、
+  待機時に生成％表示が残らないようにしました。
+- 01入力素材側の「続きも人物固定で繋ぐ」チェックは削除し、
+  延長は出力・キュー側の延長パネルに一本化しました。延長時の
+  人物強化・参照画像の自動引き継ぎは維持されます。
+- 絵コンテのカットを区間プロンプトにする時、各カットのセリフ
+  （話者・声の説明・開始秒）も対応区間へ公式形式で入り、空欄カットは
+  喋りません。音声は自動ON、区間セリフはプロジェクト記録に残ります。
+
+### English
+
+- The extend panel now accepts external video files by drag & drop
+  (or click): mp4 / webm / mov / mkv / m4v, even if not made with
+  Tela. The clip is registered as the extension source, shown in
+  OUTPUT MONITOR with duration and resolution, and can be continued
+  with the same prompt / repeat / seed / auto-join flow, segment
+  timeline, seam QC and joining. Reference images and identity-lock
+  settings from the input panel carry over when present; extending
+  without references also works.
+- Reference images (max 8) and V2V character images now accumulate
+  one by one by drag or selection, with counts on thumbnails and
+  per-image removal.
+- Fixed overlapping text in the extend row and a stale percent
+  display remaining while idle. The input-panel identity-chain
+  checkbox was removed; extending lives in the Output / Queue panel.
+- When storyboard cuts become extend segments, each cut's dialogue
+  (speaker, voice description, start second) is inserted into its
+  segment in the official format, unaltered by Ollama conversion.
+  Cuts with no dialogue stay silent, voice audio turns on
+  automatically, and segment dialogue is kept in the project report.
