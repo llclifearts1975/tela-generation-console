@@ -11,6 +11,176 @@ tela（MiniMax H3）用のローカル動画生成コンソールです。ComfyU
 「最初／最後フレーム＋参照画像＋プロンプト」を入れるだけで生成できる
 ブラウザUIを用意しました。
 
+![Tela Generation Console メイン画面](docs/screenshot_main.jpg)
+
+> **非公式プロジェクトです。** 本リポジトリは
+> [sfumato-ai/tela](https://github.com/sfumato-ai/tela) の公式UIではなく、
+> Sfumato AI とは無関係の独立したインターフェース層です。
+> tela本体・CUDAランタイム・モデル重みは同梱していません。
+
+### telaとは／このコンソールとは
+
+[tela](https://github.com/sfumato-ai/tela) は、MiniMax-H3 系モデル
+（Ref2VA／FL2VA など）をローカルGPUで動かす、C++20＋CUDAの
+単一バイナリ推論エンジンです。Pythonのノードグラフを手で繋ぐ代わりに、
+CLIフラグやHTTPサーバーから決定的に呼べるのが公式の売りで、
+対応GPUは RTX 30／40／50 系（`sm_86`／`sm_89`／`sm_120` の
+配布バイナリ。RTX 20系はソースビルド、A100等の `sm_80` は非対応）、
+ベータ版のため v1.0.0 までは仕様が変わる可能性があります。
+
+ただしCLIは、フラグ・モデルファイル名・参照の書き方を覚える必要があり、
+「ノード配線は面倒だけど、コマンドも面倒」という人には入口がありません。
+このコンソールはその間を埋めるもので、やることは単純です。
+
+1. **01 Input**：モードを選び、最初／最後フレームと参照画像を入れる
+2. **02 Prompt**：簡単な日本語の指示を書く（任意でOllamaが英語プロンプト化）、
+   または英語プロンプトを直接書く。サイズ・秒数・シードを決める
+3. **03 Output & Queue**：「Generate」でキューへ投入し、完成カードで
+   プレビュー・ダウンロード、必要ならその場でアップスケール
+4. **04 System**：GPU／VRAM／CPU／RAMのグラフで、生成中かどうかと
+   取り合いが起きていないかを確認する
+
+生成そのものは tela 本体（`tela render`）が実行します。このUIは
+入力を集めてコマンドを組み立て、キューと進捗と出力を管理するだけなので、
+画質・速度・対応モデルは tela 本体とモデル重みに依存します。
+
+### 他のTela UIとの違い（正直な位置づけ）
+
+コミュニティには先行する高機能なUIがあります。例えば
+[panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio) は
+Beginner／Pro の2ワークスペース、モデル自動ダウンロード、マルチGPU選択、
+キャラ差し替え、16MP静止画、ストーリーボード等まで備えた
+本格ワークベンチです。MarsSovereign の Tela WebUI も
+H3-Image／Ideogram／長尺連結など広い範囲をカバーしています。
+
+このコンソールは、それらと機能の広さで競うものではありません。
+意図的に範囲を絞っています。
+
+| | このコンソール | 高機能ワークベンチ系UI |
+|---|---|---|
+| 主目的 | 動画を「入れて押す」で作る | telaの全機能を使い切る |
+| 対象モデル | MiniMax H3 動画（FL2VA／Ref2VA）中心 | H3-Image、Ideogram、差し替え等も |
+| モデル入手 | 自分で置く（ファイル名を明記） | 自動ダウンロード／モデル管理あり |
+| 依存 | Python標準ライブラリのみ、pip不要 | プロジェクトにより追加依存あり |
+| 日本語 | 日本語の指示→英語プロンプト変換が主役、UI12言語 | 英語／中国語中心のものが多い |
+| 見た目 | テーマ5種＋キャラクター表示 | ワークベンチ型が中心 |
+
+「まず1本作りたい」「日本語で指示したい」「ComfyUIのモデルフォルダを
+そのまま使いたい」人向けです。モデル管理・静止画・細かいサンプラー制御が
+必要になったら、上記の先行UIや tela 公式CLI／ComfyUIノードへ
+移るのが正直な使い分けです。
+
+### 3つのモードの使い分け
+
+- **通常（最初／最後フレーム＋参照画像）**
+  最初フレームを入れると「その絵が動き出す」生成になります。
+  最後フレームも入れると、最初→最後の変化へ向かう動きになります
+  （FL2VA）。参照画像は見た目の補助で、1枚目が主役キャラ
+  （顔・髪の長さ・体型を維持）、2枚目以降は衣装・小物・背景の役割です。
+  フレームなし・プロンプトだけでも生成できます。
+- **人物強化（identity lock）**
+  参照画像1枚目の顔・髪・体型を強く固定します。同じキャラを
+  場面違いで何本も作るとき用です。プロンプト変換時も
+  「同じ顔・同じ髪の長さ・同じ体型」を明示する文が自動で補われます。
+  ただし完全な同一人物保証ではなく、大きく速い動きでは
+  手・髪が崩れることがあります。小さくゆっくりした動きの方が安定します。
+- **V2V動きトレース**
+  1番目に動き元の動画、2番目以降に置換したいキャラ画像を入れます。
+  元動画の動きとカメラを、別キャラへトレースします。
+  2人同時置換も実証済みで、その場合は左右の位置と服・髪を
+  プロンプトに具体的に書くのがコツです。参照動画は1本までです。
+
+### サイズ・秒数・シード
+
+- サイズは `1024x576`（16:9、既定）／`1280x704`／`768x768`／
+  `576x1024`（縦）から選べます。大きくするほどGPU時間とVRAMが増えます。
+- 秒数は1〜30秒（24fps換算、例：5.2秒＝125フレーム）。
+  長いほど生成時間だけでなく、後半の破綻・別人化のリスクも増えます。
+  まず5秒前後で当たりを取り、良ければ伸ばすのがおすすめです。
+- シードを固定すると、プロンプトを少し変えた比較がしやすくなります。
+  変えると同じ指示でも別の当たりが出ます。
+
+### 日本語指示→英語プロンプト変換（Ollama、任意）
+
+「メイド喫茶で笑顔で手を振って、最後にウインク。カメラはゆっくり寄る」
+のような簡単な指示を、PC内のOllama（ローカルLLM）で
+MiniMax H3 向けの詳細な英語プロンプトへ変換します。
+変換結果は編集可能な欄に入るので、直してから生成できます。
+外部送信はしません。生成開始時にはLLMをVRAMから解放し、
+GPUを生成側へ明け渡します。Ollamaが無くても、英語プロンプトを
+直接書けば生成できます。変換精度は使うLLMに依存します。
+
+プロンプトのコツ：
+
+- 動きは「誰が・何を・どの順番で」を時系列で書く。1カット1動作が安定します
+- カメラは固定／ゆっくり寄る／少し横へ、程度に抑えると輪郭が溶けにくいです。
+  高速移動＋カメラの大回転を重ねると顔・手・髪が崩れやすくなります
+- 参照画像を使う場合は、どの画像が誰か（1枚目＝主役）を意識して書きます
+- 文字・ロゴ・数字を画面に入れる指示は崩れやすいので、後工程で重ねる方が確実です
+
+### キューと生成中の挙動
+
+- 待ちキューは最大20件、FIFO（入れた順）です。サーバーを再起動しても
+  キューは復元されます。ブラウザを更新しても生成は止まりません
+  （生成はサーバー側で管理しています）。
+- ComfyUIや別のtelaが生成中の間は、順番が来ても待機してから開始し、
+  GPUの取り合いによる極端な遅延を避けます。左下のシステムグラフで
+  GPU使用率・VRAM・温度と、直近約2分の推移を確認できます。
+- 目安（RTX 4070 Ti実測）：1024×576・約5.2秒で約130秒。
+  他のGPU作業（学習・別生成）と同時実行すると数倍〜10倍遅くなることが
+  あるため、遅いと感じたらまずグラフと他プロセスを確認してください。
+
+### アップスケール（Real-CUGAN）
+
+完成ジョブカードの「⬆ アップスケール」から、または出力パネルの
+アップスケール欄から、動画／画像を Real-CUGAN（MIT、アニメ向け）で
+2x・3x・4x・FHD上限（長辺1920）に拡大できます。
+動画はフレーム分解→一括拡大→再エンコードまで自動です。
+
+![アップスケール Before / After](docs/upscale_before_after.jpg)
+
+実測（2026-12-20、RTX 4070 Ti、生成と並行）：
+画像1024×576→2048×1152が約5秒、動画12フレームの一括拡大＋
+NVENC再エンコードまで成功。アップスケールは解像度を上げるもので、
+生成時点で崩れた手・顔を直すものではありません。先に生成側で
+当たりを引いてから拡大するのが順序です。
+
+### テーマと言語
+
+- テーマ5種：みお（キャラクター表示、まばたき・にっこり・口パクが
+  ランダム間隔で動きます）／サイバー（キャラなし）／明るいシンプル／
+  パステル／黒系。右下の歯車ボタンから切り替え、ブラウザに保存されます。
+  みお以外のテーマではUI文も通常の文章になります。
+- 言語12種：日本語・English・简体中文・繁體中文・한국어・Español・
+  Français・Deutsch・Português・Русский・العربية（RTL）・हिन्दी。
+  歯車設定から切り替え、ブラウザ言語の自動判定と `?lang=es` のような
+  URL指定にも対応します。言語を変えても生成条件は変わりません。
+
+### よくある詰まり
+
+- **生成が異常に遅い**：他のGPU作業（LoRA学習、ComfyUI、LM Studioの
+  モデル常駐など）と取り合っている可能性が高いです。システムグラフの
+  VRAMが満杯に近い場合は、他方を止めるか終わるのを待ってください。
+- **モデルが見つからない**：`TELA_MODELS` の指すフォルダに、下記の
+  ファイル名どおりに置かれているか確認してください。ComfyUIの
+  モデルフォルダをそのまま指しても構いません。
+- **Ollama変換ができない**：Ollama未導入でも生成自体は可能です。
+  英語プロンプトを直接書いてください。変換を使う場合はOllamaを起動し、
+  変換用LLMを取得しておいてください。
+- **顔が変わる／手が崩れる**：人物強化モード＋参照1枚目を主役にし、
+  動きを小さくゆっくりに、カメラを抑えてください。それでも崩れる
+  カットは、シードを変えて引き直す方が早いことが多いです。
+- **30秒が破綻する**：仕様上は指定できますが、長尺ほど後半が不安定です。
+  短いカットを分けて作り、編集で繋ぐ方が安定します。
+
+### 対応していないこと
+
+- 静止画生成（H3-Image／Ideogram）、モデル自動ダウンロード、
+  マルチGPU選択、ストーリーボード、サンプラー等の細部制御は
+  このUIの範囲外です。必要な場合は tela 公式CLIや先行UIを使ってください。
+- Windows前提です（起動バッチ、保存先ピッカー等）。サーバー自体は
+  Python標準ライブラリのみですが、他OSでの動作は未検証です。
+
 ### できること
 
 - 最初フレーム／最後フレーム（任意）＋参照画像 最大8枚＋参照動画1本（V2V動きトレース）
@@ -111,6 +281,160 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 A local video-generation console for tela (MiniMax H3). For people who find
 wiring ComfyUI nodes — or having an agent optimize them — too much hassle:
 just drop in first/last frames, reference images and a prompt, and generate.
+
+![Tela Generation Console main screen](docs/screenshot_main.jpg)
+
+> **Unofficial project.** This is not an official UI for
+> [sfumato-ai/tela](https://github.com/sfumato-ai/tela) and is not affiliated
+> with Sfumato AI. The tela engine, CUDA runtime and model weights are
+> **not** bundled.
+
+### What tela is, and what this console is
+
+[tela](https://github.com/sfumato-ai/tela) is a single-binary C++20/CUDA
+inference engine that runs MiniMax-H3 family models (Ref2VA / FL2VA and
+more) on a local GPU — deterministic CLI flags and an HTTP server instead of
+hand-wired Python node graphs. Release binaries target RTX 30/40/50 series
+(`sm_86` / `sm_89` / `sm_120`; RTX 20 needs a source build, `sm_80` such as
+A100 is unsupported), and it is beta software until v1.0.0, so flags may change.
+
+The CLI still asks you to remember flags, weight filenames and reference
+syntax. This console fills that gap with four panels:
+
+1. **01 Input** — pick a mode, add first/last frames and reference images
+2. **02 Prompt** — write a simple idea (optionally converted to a detailed
+   English prompt by a local Ollama LLM) or write the English prompt
+   directly; set size, duration and seed
+3. **03 Output & Queue** — press Generate, then preview / download from the
+   finished job card, and upscale in place if needed
+4. **04 System** — GPU / VRAM / CPU / RAM graphs so you can see whether
+   generation is running and whether something else is hogging the GPU
+
+Generation itself is done by tela (`tela render`). This UI only collects
+inputs, builds the command, and manages the queue, progress and outputs —
+quality, speed and model support depend on tela and the weights.
+
+### How this differs from other Tela UIs (honest positioning)
+
+The community already has full-featured UIs. For example,
+[panxxpan/Tela-H3-Studio](https://github.com/panxxpan/Tela-H3-Studio) is a
+proper workbench with Beginner/Pro workspaces, automatic model downloads,
+multi-GPU selection, character swap, 16 MP stills and storyboards, and
+MarsSovereign's Tela WebUI covers H3-Image, Ideogram and long-video chaining.
+
+This console does not compete on breadth. It is deliberately narrow:
+
+| | This console | Full workbench UIs |
+|---|---|---|
+| Goal | Make a video by "drop in and press" | Use every tela feature |
+| Models | MiniMax H3 video (FL2VA / Ref2VA) | Also H3-Image, Ideogram, swap, … |
+| Weights | You place them (exact filenames listed) | Auto-download / model manager |
+| Dependencies | Python standard library only, no pip | Varies by project |
+| Language | Japanese idea → English prompt is the headline; 12 UI languages | Mostly English / Chinese |
+| Look | 5 themes + animated character | Workbench-style |
+
+It is for people who want a first clip quickly, want to direct in Japanese,
+or want to reuse an existing ComfyUI models folder. When you need model
+management, stills, or fine sampler control, move to the UIs above, the
+official tela CLI, or ComfyUI nodes.
+
+### The three modes
+
+- **Normal (first/last frame + references)** — a first frame makes "this
+  image starts moving"; adding a last frame steers the motion toward that
+  ending (FL2VA). Reference #1 is the main character (face, hair length and
+  body kept); #2 onward are outfit / props / background. Prompt-only works too.
+- **Identity lock** — strongly fixes face, hair and body from reference #1,
+  for making many clips of the same character. Prompt conversion also adds
+  explicit same-face / same-hair-length / same-body wording. It is not a
+  guarantee: large fast motion can still break hands and hair, so small,
+  slow movements are more stable.
+- **V2V motion trace** — first item is the source video, the rest are
+  replacement character images; the source motion and camera are traced
+  onto them. Two-person replacement is verified; describe left/right
+  positions plus outfit and hair concretely. One reference video maximum.
+
+### Size, duration, seed
+
+- Sizes: `1024x576` (16:9, default), `1280x704`, `768x768`, `576x1024`
+  (portrait). Larger costs more GPU time and VRAM.
+- Duration 1–30 s at 24 fps (e.g. 5.2 s = 125 frames). Longer means more
+  time and more breakup / identity-drift risk near the end. Find a good
+  ~5 s take first, then extend.
+- A fixed seed makes prompt tweaks comparable; changing it draws a new take.
+
+### Japanese idea → English prompt (Ollama, optional)
+
+A simple instruction such as "she waves with a smile in a maid café and
+winks at the end, slow camera push-in" is converted by Ollama on the same
+PC into a detailed MiniMax H3 English prompt. The result lands in an
+editable field. Nothing is sent outside; the LLM is unloaded from VRAM
+when generation starts. Without Ollama, write English prompts directly.
+Conversion quality depends on the LLM you use.
+
+Prompt tips: write actions in time order, one action per shot; keep the
+camera fixed or slowly pushing in (fast subject motion plus a big camera
+orbit melts faces, hands and hair); be explicit about which reference is
+who; and add on-screen text/logos in post rather than in generation.
+
+### Queue and behaviour while generating
+
+- Up to 20 waiting jobs, FIFO, restored after a server restart. Refreshing
+  the browser does not stop generation (the server owns the jobs).
+- If ComfyUI or another tela is busy, your job waits its turn instead of
+  fighting for the GPU. The system panel shows GPU / VRAM / temperature
+  with roughly the last two minutes of history.
+- Reference point (RTX 4070 Ti): 1024×576, ~5.2 s ≈ 130 s. Running other
+  GPU work at the same time (training, another render, a resident LM
+  Studio model) can make it several times to ~10× slower — check the
+  graphs and other processes first if it feels abnormally slow.
+
+### Upscaling (Real-CUGAN)
+
+From a finished job card's "⬆ Upscale" button, or the output panel, videos
+and images can be upscaled with Real-CUGAN (MIT, anime-tuned) at
+2x / 3x / 4x / FHD cap (long edge 1920). Video is split into frames,
+batch-upscaled and re-encoded automatically.
+
+![Upscale before / after](docs/upscale_before_after.jpg)
+
+Measured 2026-12-20 on an RTX 4070 Ti while generation was also running:
+1024×576 → 2048×1152 image in ~5 s; a 12-frame video batch plus NVENC
+re-encode succeeded. Upscaling raises resolution; it does not repair hands
+or faces that already broke during generation.
+
+### Themes and languages
+
+- 5 themes: Mio (animated character — blinks, smiles and lip-syncs at
+  random intervals), Cyber (no character), Light, Pastel, Noir, switched
+  from the gear button and saved in the browser. Non-Mio themes also use
+  plain UI wording.
+- 12 languages: Japanese, English, 简体中文, 繁體中文, 한국어, Español,
+  Français, Deutsch, Português, Русский, العربية (RTL), हिन्दी, with
+  browser-language auto-detection and `?lang=es`-style URL override.
+  Changing language never changes generation settings.
+
+### Common problems
+
+- **Abnormally slow** — another GPU job is probably competing. If VRAM is
+  nearly full in the system panel, stop or wait for the other work.
+- **Model not found** — check the exact filenames under `TELA_MODELS`.
+  Pointing it at an existing ComfyUI models folder is fine.
+- **Ollama conversion fails** — generation still works without Ollama;
+  write the English prompt directly, or start Ollama and pull a model.
+- **Face changes / hands break** — use identity lock with reference #1 as
+  the character, keep motion small and slow, restrain the camera, and
+  re-roll the seed if a take is broken.
+- **30 s falls apart** — allowed, but long takes destabilise toward the
+  end. Shorter cuts joined in editing are more reliable.
+
+### Out of scope
+
+Still-image generation (H3-Image / Ideogram), automatic model downloads,
+multi-GPU selection, storyboards and fine sampler control are not in this
+UI; use the official tela CLI or the fuller UIs above for those.
+Windows is assumed (launcher batch files, save-folder picker); the server
+itself is Python standard library only, but other OSes are unverified.
 
 ### Features
 
