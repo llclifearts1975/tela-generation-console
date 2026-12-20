@@ -1,0 +1,9 @@
+key.txt
+jobs/
+outputs/
+models/
+tools/
+__pycache__/
+*.log
+*.bak*
+config.bat
