@@ -116,6 +116,20 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 元音声をそのまま使います。チェック状態は日本語指示→プロンプト変換
 にも反映されます。
 
+### カメラ指定チェック（v25）
+
+プロンプト欄の下の「🎬 シネマモード」をONにすると「🎥 カメラ指定」が現れます（普段はOFFで非表示、状態はブラウザに保存）。OFFの間は選択が残っていてもプロンプトへ組み込みません。ショットサイズ、
+カメラアングル、カメラワーク、レンズ・被写界深度、構図、照明・質感の
+6カテゴリ・全65択を、各項目の小さなSVG図解（人物フレーミング／カメラ位置／矢印／レンズ・構図・照明の模式図、外部画像なし）を見ながらチェックで選ぶだけで、選択した英語用語
+（例：`medium close-up`, `low angle`, `slow dolly-in`）が
+`CAMERA:` 行として生成プロンプトへ自動で組み込まれます。
+
+- 各カテゴリ1つまで（カメラワークだけ複数可）。もう一度押すと解除、
+  「クリア」で全解除。選択はブラウザに保存されます
+- 日本語指示→Ollama変換でもカメラ指定は保持され、変換結果に含まれます。
+  英語プロンプト直書きでも末尾側へ追記され、重複追記はしません
+- 未選択なら従来どおりのプロンプトで生成します
+
 ### 日本語指示→英語プロンプト変換（Ollama、任意）
 
 「メイド喫茶で笑顔で手を振って、最後にウインク。カメラはゆっくり寄る」
@@ -419,6 +433,24 @@ selected sound (voice and effects cannot be separated from the
 source track). The source audio is reused verbatim only when both
 checkboxes and keep-source-audio are on. The checkbox state also
 feeds the Japanese-idea → prompt conversion.
+
+### Camera picker checkboxes (v25)
+
+Turn on “🎬 Cinema mode” under the prompt box to reveal the “🎥 Camera” section (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 65 checkbox
+choices, each with a small inline SVG diagram (framing / camera
+position / arrows / lens, composition and lighting schematics; no
+external images), across six categories — shot size, camera angle, camera
+movement, lens / depth of field, composition, and lighting / look.
+Checked terms (e.g. `medium close-up`, `low angle`, `slow dolly-in`)
+are automatically added to the generation prompt as a `CAMERA:` line.
+
+- One choice per category (camera movement allows multiple); click
+  again to clear one, or use “Clear” for all. Choices are saved in
+  the browser
+- Camera choices are kept through Japanese-idea → Ollama conversion
+  and are also appended to hand-written English prompts, without
+  duplicating an existing `CAMERA:` line
+- With nothing checked, prompts generate exactly as before
 
 ### Japanese idea → English prompt (Ollama, optional)
 

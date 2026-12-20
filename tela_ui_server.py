@@ -56,7 +56,7 @@ def _save_meta(job):
                 ("id", "status", "prompt", "size", "frames", "seed", "seconds",
                  "first_frame", "last_frame", "refs", "created", "error",
                  "mode", "guide_video", "char_descs", "keep_audio",
-                 "voice_audio", "sfx_audio",
+                 "voice_audio", "sfx_audio", "camera",
                  "save_dir", "upscale_scale", "upscale_src", "out_ext",
                  "saved_path", "log")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
@@ -500,8 +500,83 @@ def _expand_problems(text, has_first, ref_count, has_last=False):
                             "fully_preserved from <Picture 1>")
     return problems
 
+
+# ===== v25: シネマ系カメラ指定（チェック選択 -> 英語用語をプロンプトへ） =====
+CAMERA_OPTIONS = {
+    "shot": ["extreme long shot", "long shot", "full shot", "medium long shot",
+             "medium shot", "medium close-up", "close-up", "extreme close-up",
+             "over-the-shoulder shot", "POV shot"],
+    "angle": ["eye-level angle", "high angle", "low angle", "bird's-eye view",
+              "worm's-eye view", "Dutch angle", "profile shot",
+              "three-quarter view", "back shot", "frontal shot"],
+    "movement": ["static locked-off camera", "slow dolly-in", "slow dolly-out",
+                 "tracking shot", "follow shot", "leading shot", "arc shot",
+                 "orbit shot", "crane up", "crane down", "pan", "tilt",
+                 "zoom in", "zoom out", "handheld camera", "Steadicam shot",
+                 "rack focus", "whip pan", "dolly zoom"],
+    "lens": ["wide-angle lens", "ultra-wide lens", "normal lens",
+             "medium telephoto lens", "telephoto lens with lens compression",
+             "shallow depth of field", "deep focus", "anamorphic lens look"],
+    "composition": ["rule of thirds", "center framing", "symmetrical composition",
+                    "leading lines", "frame within a frame", "negative space",
+                    "foreground framing", "looking room"],
+    "lighting": ["soft light", "hard light", "rim light", "backlight",
+                 "high-key lighting", "low-key lighting", "natural light",
+                 "practical lights", "silhouette lighting",
+                 "cinematic color grade with film grain"],
+}
+CAMERA_LABELS = {"shot": "shot size", "angle": "camera angle",
+                 "movement": "camera movement", "lens": "lens / depth of field",
+                 "composition": "composition", "lighting": "lighting / look"}
+
+def parse_camera(raw):
+    """クライアントのカメラ選択をホワイトリストで検証して正規化する。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except Exception:
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out = {}
+    for cat, allowed in CAMERA_OPTIONS.items():
+        vals = data.get(cat) or []
+        if isinstance(vals, str):
+            vals = [vals]
+        picked = []
+        for v in vals:
+            if v in allowed and v not in picked:
+                picked.append(v)
+        if cat != "movement":
+            picked = picked[:1]
+        if picked:
+            out[cat] = picked
+    return out
+
+def camera_terms(camera):
+    return [t for cat in CAMERA_OPTIONS for t in (camera or {}).get(cat, [])]
+
+def camera_line(camera):
+    parts = [f"{CAMERA_LABELS[cat]}: {', '.join(camera[cat])}"
+             for cat in CAMERA_OPTIONS if camera.get(cat)]
+    return ("CAMERA: " + "; ".join(parts) +
+            ". Keep these camera choices consistent throughout the clip.")
+
+def apply_camera_directive(prompt_text, camera):
+    """カメラ指定をプロンプトへ確定反映する。既存CAMERA行は置換し重複させない。"""
+    if not camera or not camera_terms(camera):
+        return prompt_text
+    line = camera_line(camera)
+    if re.search(r"(?m)^CAMERA:.*$", prompt_text):
+        return re.sub(r"(?m)^CAMERA:.*$", line, prompt_text, count=1)
+    if "overall_soundscape:" in prompt_text:
+        return prompt_text.replace("overall_soundscape:",
+                                   line + "\n\noverall_soundscape:", 1)
+    return prompt_text.rstrip() + "\n\n" + line
+
 def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
-                  voice_audio=True, sfx_audio=True):
+                  voice_audio=True, sfx_audio=True, camera=None):
     models = ensure_ollama()
     if model not in models:
         raise RuntimeError(f"モデル {model} がPCに無い。入っているもの: {', '.join(models)}")
@@ -525,6 +600,10 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
     else:
         inputs.append("audio: voice OFF, sound effects OFF - silent video; do not "
                       "describe any dialogue, voice, sound effects, ambient sound or music")
+    if camera and camera_terms(camera):
+        inputs.append("mandatory camera choices selected by the user (keep every "
+                      "term verbatim in the final prompt and stage the scene "
+                      "around them): " + camera_line(camera))
     user = (f"Duration: {seconds} seconds. Frame size: {size}. "
             f"Inputs: {'; '.join(inputs)}.\n"
             f"User idea in Japanese or English (omitted subjects = the main character):\n{idea}")
@@ -553,7 +632,7 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
              ". The main character must be visible from the first frame, be the "
              "subject of every action verb, wear/use the reference items, and stay "
              "the same person through any transformation. Output ONLY the prompt."}]
-    return text, round(time.time() - t0, 1)
+    return apply_camera_directive(text, camera), round(time.time() - t0, 1)
 
 
 IDENTITY_LOCK = (
@@ -1069,6 +1148,21 @@ input[type=file]:hover{border-color:var(--cyan);background:rgba(0,229,255,.05)}
 input[type=file]::file-selector-button{margin-right:10px;border:1px solid rgba(0,229,255,.55);
  background:rgba(0,229,255,.12);color:var(--cyan);font-weight:800;padding:7px 12px;cursor:pointer;letter-spacing:.06em}
 input[type=checkbox]{width:auto;accent-color:var(--cyan)}
+/* v25 camera picker */
+#cameraBox{margin-top:14px;border:1px solid rgba(138,92,255,.4);background:rgba(10,6,28,.55);padding:12px 12px 8px}
+#cameraBox .camhead{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#cameraBox .camtitle{font-size:13px;font-weight:800;letter-spacing:.08em;color:#e6dcff}
+#cameraClear{width:auto;margin-left:auto;padding:7px 12px;font-size:12px;background:rgba(255,56,96,.16);border:1px solid rgba(255,56,96,.5);color:#ffb3c2;clip-path:none}
+.camcat{margin-top:12px}
+.camcat h3{margin:0 0 7px;font-size:12px;letter-spacing:.12em;color:var(--cyan)}
+.camopts{display:flex;flex-wrap:wrap;gap:6px}
+.camopt{display:inline-flex;align-items:center;gap:6px;margin:0;padding:7px 9px;font-size:12px;font-weight:600;color:#c9def8;background:rgba(2,7,18,.75);border:1px solid var(--line2);cursor:pointer}
+.camopt:hover{border-color:var(--cyan)}
+.camopt:has(input:checked){border-color:var(--violet);background:rgba(138,92,255,.22);color:#fff;box-shadow:0 0 12px rgba(138,92,255,.35)}
+.camopt .camen{font:700 10px ui-monospace,Consolas,monospace;color:var(--dim)}
+.camicon{width:36px;height:25px;flex:none;color:var(--cyan)}
+.camopt:has(input:checked) .camicon{color:#fff}
+#cameraSummary{margin-top:11px;font:700 11px/1.7 ui-monospace,Consolas,monospace;color:#9be9ff;word-break:break-word}
 .frames{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 .preview{width:100%;aspect-ratio:16/9;object-fit:cover;margin-top:9px;display:none;
  border:1px solid rgba(0,229,255,.45);box-shadow:0 0 18px rgba(0,229,255,.16)}
@@ -1699,6 +1793,17 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
    <label style="font-weight:400"><input id="sfxAudio" type="checkbox" checked> 🔊 効果音を入れる</label>
   </div>
   <div class="note" style="margin-top:2px">両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。</div>
+  <div class="row" style="margin-top:10px;align-items:center">
+   <label style="font-weight:700;margin:0"><input id="cinemaMode" type="checkbox"> 🎬 シネマモード</label>
+   <span class="note" id="cinemaNote" style="margin:0">ONでカメラ指定が現れるにゃん</span>
+  </div>
+  <div id="cameraBox" style="display:none">
+   <div class="camhead"><span class="camtitle">🎥 カメラ指定</span><span class="en" style="font:700 9px ui-monospace,Consolas,monospace;letter-spacing:.2em;color:var(--cyan)">CAMERA</span>
+    <button id="cameraClear" type="button">クリア</button></div>
+   <div class="note" id="cameraNote" style="margin-top:6px">チェックしたカメラ指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。各カテゴリ1つまで（カメラワークだけ複数可）、もう一度押すと解除だにゃん。</div>
+   <div id="cameraCats"></div>
+   <div id="cameraSummary"></div>
+  </div>
   <div class="row">
    <div><label>サイズ<span class="en">SIZE</span></label>
     <select id="size"><option>1024x576</option><option>1280x704</option><option>768x768</option><option>576x1024</option></select></div>
@@ -1742,7 +1847,7 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   過去ジョブは新しい5件だけ表示し、それより古い分は折り畳まれるにゃん。サーバーを再起動すると投入ジョブ（履歴・キュー）はクリアされるにゃん（保存先フォルダへコピー済みの完成ファイルは残るにゃん）。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v24 JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v25 CAMERA PICKER + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -1826,6 +1931,7 @@ const EN_MAP=[
  ["1番目：動き元の動画","1st: source motion video"],["2番目以降：キャラ画像（最大8枚）","2nd onward: character images (max 8)"],
  ["元動画の音声をそのまま使う","Keep the source video audio"],
  ["🎙 音声を入れる","🎙 Include voice"],["🔊 効果音を入れる","🔊 Include sound effects"],
+ ["🎥 カメラ指定","🎥 Camera"],["クリア","Clear"],
  ["両方オフ＝無音。音声のみ／効果音のみも選べるにゃん。V2Vで片方オフの時は元音声をそのまま使わず、選んだ音だけ生成するにゃん。",
   "Both off = silent. Voice-only or sound-effects-only also works. In V2V with one off, the source audio is not reused — only the selected sound is generated."],
  ["音声","Audio"],
@@ -1956,7 +2062,7 @@ function applyTone(){
  const es=document.getElementById("expandStatus");
  if(es&&es.textContent)es.textContent=LANG!=="ja"?localize(es.textContent):(mio?unplainify(es.textContent):plainify(es.textContent));
  document.querySelectorAll("body *:not(script):not(style)").forEach(el=>{
-  if(el.closest("#busyBanner,#themeNote,#expandStatus,#queueList,#myJobList,#framesNote,#genState,.sysdyn,#saveNote,#dirPicker"))return;
+  if(el.closest("#busyBanner,#themeNote,#expandStatus,#queueList,#myJobList,#framesNote,#genState,.sysdyn,#saveNote,#dirPicker,#cameraBox,#cinemaNote"))return;
   el.childNodes.forEach(n=>{if(n.nodeType!==3)return;
    if(!origText.has(n))origText.set(n,n.nodeValue);
    n.nodeValue=LANG!=="ja"?localize(origText.get(n)):(mio?origText.get(n):plainify(origText.get(n)));});
@@ -2167,6 +2273,190 @@ $("voiceAudio").checked=localStorage.getItem("telaVoiceAudio")!=="0";
 $("sfxAudio").checked=localStorage.getItem("telaSfxAudio")!=="0";
 $("voiceAudio").addEventListener("change",()=>localStorage.setItem("telaVoiceAudio",$("voiceAudio").checked?"1":"0"));
 $("sfxAudio").addEventListener("change",()=>localStorage.setItem("telaSfxAudio",$("sfxAudio").checked?"1":"0"));
+/* ===== v25: cinema camera picker (checkbox -> prompt) ===== */
+const CAMERA_CATS=[
+ {id:"shot",ja:"ショットサイズ",en:"Shot size",multi:false,opts:[
+  ["全身遠景","extreme long shot"],["ロング","long shot"],["全身","full shot"],
+  ["膝上","medium long shot"],["腰上","medium shot"],["胸上","medium close-up"],
+  ["顔アップ","close-up"],["目・手アップ","extreme close-up"],
+  ["肩越し","over-the-shoulder shot"],["主観POV","POV shot"]]},
+ {id:"angle",ja:"カメラアングル",en:"Camera angle",multi:false,opts:[
+  ["目線","eye-level angle"],["俯瞰気味","high angle"],["煽り","low angle"],
+  ["真俯瞰","bird's-eye view"],["地面から","worm's-eye view"],["斜め構図","Dutch angle"],
+  ["真横","profile shot"],["斜め45度","three-quarter view"],["背後","back shot"],["正面","frontal shot"]]},
+ {id:"movement",ja:"カメラワーク（複数可）",en:"Camera movement (multiple)",multi:true,opts:[
+  ["固定","static locked-off camera"],["ゆっくり寄る","slow dolly-in"],["ゆっくり引く","slow dolly-out"],
+  ["並走","tracking shot"],["追いかける","follow shot"],["前から後退","leading shot"],
+  ["弧を描く","arc shot"],["周回","orbit shot"],["上昇","crane up"],["下降","crane down"],
+  ["パン","pan"],["ティルト","tilt"],["ズームイン","zoom in"],["ズームアウト","zoom out"],
+  ["手持ち","handheld camera"],["ステディカム","Steadicam shot"],["ピント移動","rack focus"],
+  ["高速パン","whip pan"],["ドリーズーム","dolly zoom"]]},
+ {id:"lens",ja:"レンズ・被写界深度",en:"Lens / depth of field",multi:false,opts:[
+  ["広角","wide-angle lens"],["超広角","ultra-wide lens"],["標準","normal lens"],
+  ["中望遠","medium telephoto lens"],["望遠圧縮","telephoto lens with lens compression"],
+  ["背景ぼかし","shallow depth of field"],["全焦点","deep focus"],["アナモルフィック","anamorphic lens look"]]},
+ {id:"composition",ja:"構図",en:"Composition",multi:false,opts:[
+  ["三分割","rule of thirds"],["中央","center framing"],["左右対称","symmetrical composition"],
+  ["誘導線","leading lines"],["枠の中の枠","frame within a frame"],["余白多め","negative space"],
+  ["手前越し","foreground framing"],["視線先に余白","looking room"]]},
+ {id:"lighting",ja:"照明・質感",en:"Lighting / look",multi:false,opts:[
+  ["柔らかい光","soft light"],["硬い光","hard light"],["輪郭光","rim light"],["逆光","backlight"],
+  ["明るい","high-key lighting"],["暗い影多め","low-key lighting"],["自然光","natural light"],
+  ["画面内の灯り","practical lights"],["シルエット","silhouette lighting"],
+  ["映画色調・粒子","cinematic color grade with film grain"]]},
+];
+
+/* v25 camera icons: lightweight inline SVG diagrams (no external images) */
+function camIcon(cat,val){
+ const S=(inner)=>`<svg class="camicon" viewBox="0 0 40 28" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">${inner}</svg>`;
+ /* mannequin figure (self-made SVG, no external/copyrighted image) */
+ const person=(x,y,s)=>`<g fill="currentColor" stroke="none" opacity=".92">
+  <circle cx="${x}" cy="${y}" r="${3.1*s}"/>
+  <path d="M${x-1.1*s} ${y+3.2*s} L${x+1.1*s} ${y+3.2*s} L${x+2.6*s} ${y+5*s} L${x+1.7*s} ${y+10.5*s} L${x-1.7*s} ${y+10.5*s} L${x-2.6*s} ${y+5*s} Z"/>
+  <path d="M${x-2.4*s} ${y+5.2*s} L${x-5.2*s} ${y+9.5*s} L${x-3.9*s} ${y+10.6*s} L${x-1.5*s} ${y+7*s} Z"/>
+  <path d="M${x+2.4*s} ${y+5.2*s} L${x+5.2*s} ${y+9.5*s} L${x+3.9*s} ${y+10.6*s} L${x+1.5*s} ${y+7*s} Z"/>
+  <path d="M${x-1.6*s} ${y+10.5*s} L${x-.2*s} ${y+10.5*s} L${x-2.8*s} ${y+17*s} L${x-4.3*s} ${y+16.4*s} Z"/>
+  <path d="M${x+.2*s} ${y+10.5*s} L${x+1.6*s} ${y+10.5*s} L${x+4.3*s} ${y+16.4*s} L${x+2.8*s} ${y+17*s} Z"/>
+  <circle cx="${x-4.6*s}" cy="${y+10*s}" r="${1*s}"/><circle cx="${x+4.6*s}" cy="${y+10*s}" r="${1*s}"/>
+ </g>`;
+ const cam=(x,y,a)=>`<g transform="translate(${x} ${y}) rotate(${a})"><rect x="-5" y="-3.5" width="8" height="7"/><path d="M3 -2 L8 -4.5 V4.5 L3 2 Z"/></g>`;
+ const arrow=(x1,y1,x2,y2)=>`<path d="M${x1} ${y1} L${x2} ${y2}"/><path d="M${x2} ${y2} l-4 -1 M${x2} ${y2} l-1 4"/>`;
+ if(cat==="shot"){
+  const m={"extreme long shot":[20,7,.55,26],"long shot":[20,5,.8,24],"full shot":[20,4,1,24],
+   "medium long shot":[20,3,1.25,25],"medium shot":[20,2,1.6,26],"medium close-up":[20,1,2,27],
+   "close-up":[20,4,3,28],"extreme close-up":[20,8,4.2,28]}[val];
+  if(val==="close-up")return S(`<rect x="3" y="2" width="34" height="24"/><circle cx="20" cy="12" r="7"/><path d="M9 26 Q20 17 31 26"/>`);
+  if(val==="extreme close-up")return S(`<rect x="3" y="2" width="34" height="24"/><path d="M7 14 Q20 4 33 14 Q20 24 7 14Z"/><circle cx="20" cy="14" r="4.5"/><circle cx="20" cy="14" r="1.5" fill="currentColor"/>`);
+  if(m)return S(`<rect x="3" y="2" width="34" height="24"/>${person(m[0],m[1],m[2])}<path d="M3 ${m[3]} H37" stroke-dasharray="3 3"/>`);
+  if(val==="over-the-shoulder shot")return S(`<circle cx="11" cy="17" r="7"/><path d="M3 27 Q11 20 19 27"/>${person(29,5,.85)}`);
+  return S(`<path d="M4 14 Q20 2 36 14 Q20 26 4 14Z"/><circle cx="20" cy="14" r="5"/><circle cx="20" cy="14" r="1.6" fill="currentColor"/>`);
+ }
+ if(cat==="angle"){
+  const pos={"eye-level angle":[7,14,0],"high angle":[7,5,28],"low angle":[7,23,-28],
+   "bird's-eye view":[20,4,90],"worm's-eye view":[20,25,-90],"Dutch angle":[7,14,0],
+   "profile shot":[6,14,0],"three-quarter view":[8,8,24],"back shot":[7,14,0],
+   "frontal shot":[7,14,0]}[val]||[7,14,0];
+  let extra="";
+  if(val==="Dutch angle")extra=`<g transform="rotate(-14 27 14)">${person(27,6,.75)}</g><path d="M18 24 L38 18" stroke-dasharray="3 3"/>`;
+  else if(val==="back shot")extra=`<circle cx="28" cy="8" r="4"/><path d="M21 25 Q28 13 35 25"/>`;
+  else if(val==="profile shot")extra=`<circle cx="29" cy="8" r="4"/><path d="M33 8 L37 10 L33 12 M29 12 V24"/>`;
+  else extra=person(28,val==="bird's-eye view"?11:6,.75);
+  return S(`${cam(pos[0],pos[1],pos[2])}<path d="M14 ${pos[1]} L22 13" stroke-dasharray="2.5 2.5"/>${extra}`);
+ }
+ if(cat==="movement"){
+  const subj=person(20,6,.7);
+  const map={
+   "static locked-off camera":`${cam(7,14,0)}<path d="M14 14 H24" stroke-dasharray="2.5 2.5"/>`,
+   "slow dolly-in":arrow(5,14,15,14),"slow dolly-out":arrow(15,14,5,14),
+   "tracking shot":arrow(5,23,35,23),"follow shot":arrow(6,14,14,14),
+   "leading shot":arrow(14,14,6,14),
+   "arc shot":`<path d="M6 22 A17 17 0 0 1 34 22"/><path d="M34 22 l-5 -1 M34 22 l-1 -5"/>`,
+   "orbit shot":`<ellipse cx="20" cy="15" rx="16" ry="9"/><path d="M36 15 l-5 -2 M36 15 l-2 4"/>`,
+   "crane up":arrow(7,24,7,5),"crane down":arrow(7,5,7,24),
+   "pan":`<path d="M6 9 A18 18 0 0 1 34 9"/><path d="M34 9 l-5 0 M34 9 l-2 4"/>`,
+   "tilt":`<path d="M33 5 A18 18 0 0 1 33 23"/><path d="M33 23 l-4 -2 M33 23 l0 -5"/>`,
+   "zoom in":`<path d="M6 6 L15 11 M6 22 L15 17 M34 6 L25 11 M34 22 L25 17"/>`,
+   "zoom out":`<path d="M15 11 L6 6 M15 17 L6 22 M25 11 L34 6 M25 17 L34 22"/>`,
+   "handheld camera":`<path d="M4 20 L10 9 L15 19 L21 8 L27 18 L34 9"/>`,
+   "Steadicam shot":`<path d="M4 18 Q12 8 20 15 T36 12"/>`,
+   "rack focus":`<circle cx="11" cy="14" r="6"/><circle cx="30" cy="14" r="3"/>${arrow(18,14,25,14)}`,
+   "whip pan":`<path d="M3 9 H28 M3 14 H34 M3 19 H28"/><path d="M34 14 l-5 -3 M34 14 l-5 3"/>`,
+   "dolly zoom":`<path d="M5 5 L14 11 M5 23 L14 17"/>${arrow(16,14,24,14)}<rect x="27" y="5" width="9" height="18"/>`};
+  return S(subj+(map[val]||arrow(5,14,15,14)));
+ }
+ if(cat==="lens"){
+  if(val.includes("shallow"))return S(`<circle cx="14" cy="14" r="6"/><circle cx="30" cy="9" r="4" opacity=".45"/><circle cx="32" cy="20" r="5" opacity=".3"/>`);
+  if(val.includes("deep"))return S(`<circle cx="10" cy="14" r="4"/><circle cx="21" cy="14" r="4"/><circle cx="32" cy="14" r="4"/><path d="M4 24 H36"/>`);
+  if(val.includes("anamorphic"))return S(`<ellipse cx="20" cy="14" rx="15" ry="7"/><path d="M2 14 H38"/>`);
+  const wide=val.includes("ultra")?16:val.includes("wide")?13:val.includes("telephoto lens with")?5:val.includes("medium telephoto")?7:10;
+  return S(`<circle cx="13" cy="14" r="7"/><circle cx="13" cy="14" r="3"/><path d="M19 11 L37 ${14-wide} M19 17 L37 ${14+wide}"/>`);
+ }
+ if(cat==="composition"){
+  const frame=`<rect x="3" y="2" width="34" height="24"/>`;
+  if(val==="rule of thirds")return S(frame+`<path d="M14 2 V26 M26 2 V26 M3 10 H37 M3 18 H37"/><circle cx="26" cy="10" r="2.6" fill="currentColor"/>`);
+  if(val==="center framing")return S(frame+person(20,5,.8));
+  if(val==="symmetrical composition")return S(frame+`<path d="M20 2 V26" stroke-dasharray="3 3"/>${person(11,6,.65)}${person(29,6,.65)}`);
+  if(val==="leading lines")return S(frame+`<path d="M3 26 L18 12 M37 26 L22 12 M3 2 L18 12 M37 2 L22 12"/><circle cx="20" cy="11" r="2.5"/>`);
+  if(val==="frame within a frame")return S(frame+`<rect x="11" y="6" width="18" height="16"/>${person(20,8,.55)}`);
+  if(val==="negative space")return S(frame+person(31,15,.55));
+  if(val==="foreground framing")return S(frame+`<circle cx="8" cy="18" r="7" opacity=".55"/>${person(28,6,.7)}`);
+  return S(frame+person(11,6,.7)+arrow(17,9,33,9));
+ }
+ // lighting
+ const sun=(x,y)=>`<circle cx="${x}" cy="${y}" r="3.4"/><path d="M${x-6} ${y} H${x-4.5} M${x+4.5} ${y} H${x+6} M${x} ${y-6} V${y-4.5} M${x} ${y+4.5} V${y+6}"/>`;
+ if(val==="rim light")return S(person(20,5,.85)+`<path d="M14 4 Q20 -1 26 4 M13 10 Q11 18 14 25 M27 10 Q29 18 26 25"/>`);
+ if(val==="backlight"||val==="silhouette lighting")return S(sun(20,7)+`<circle cx="20" cy="15" r="5" fill="currentColor"/><path d="M12 27 Q20 18 28 27" fill="currentColor"/>`);
+ if(val==="high-key lighting")return S(sun(8,8)+sun(32,8)+person(20,8,.7));
+ if(val==="low-key lighting")return S(`<rect x="3" y="2" width="34" height="24" fill="currentColor" opacity=".22"/>`+sun(8,8)+person(24,7,.75));
+ if(val==="practical lights")return S(`<path d="M8 25 V12 M4 12 H12 L10 6 H6 Z"/>${person(26,7,.7)}`);
+ if(val==="cinematic color grade with film grain")return S(`<rect x="3" y="3" width="34" height="22"/><circle cx="10" cy="9" r="1" fill="currentColor"/><circle cx="18" cy="18" r="1" fill="currentColor"/><circle cx="28" cy="8" r="1" fill="currentColor"/><circle cx="33" cy="20" r="1" fill="currentColor"/><path d="M3 21 Q14 12 24 18 T37 13"/>`);
+ if(val==="hard light")return S(sun(7,7)+person(24,7,.75)+`<path d="M18 25 L34 25 L28 19"/>`);
+ if(val==="natural light")return S(sun(8,8)+`<path d="M13 12 L24 18 M12 17 L23 22"/>${person(28,8,.65)}`);
+ return S(sun(8,8)+`<path d="M13 11 Q19 14 24 17" stroke-dasharray="2.5 2.5"/>${person(28,8,.65)}`);
+}
+let cinemaMode=localStorage.getItem("telaCinemaMode")==="1";
+let cameraState={};
+try{cameraState=JSON.parse(localStorage.getItem("telaCamera")||"{}")}catch(e){cameraState={}}
+function cameraSelection(){
+ if(!cinemaMode)return {};
+ const out={};
+ CAMERA_CATS.forEach(c=>{
+  const vals=(cameraState[c.id]||[]).filter(v=>c.opts.some(o=>o[1]===v));
+  if(vals.length)out[c.id]=c.multi?vals:vals.slice(0,1);
+ });
+ return out;
+}
+function saveCamera(){cameraState=cameraSelection();
+ localStorage.setItem("telaCamera",JSON.stringify(cameraState));}
+function renderCamera(){
+ const ja=LANG==="ja";
+ $("cinemaMode").checked=cinemaMode;
+ $("cameraBox").style.display=cinemaMode?"block":"none";
+ document.querySelector('label:has(#cinemaMode)').lastChild.textContent=ja?" 🎬 シネマモード":" 🎬 Cinema mode";
+ $("cinemaNote").textContent=ja?toneText(cinemaMode?"カメラ指定をプロンプトへ入れるにゃん":"ONでカメラ指定が現れるにゃん"):(cinemaMode?"Camera choices are added to the prompt":"Turn on to show camera choices");
+ document.querySelector("#cameraBox .camtitle").textContent=ja?"🎥 カメラ指定":"🎥 Camera";
+ $("cameraClear").textContent=ja?"クリア":"Clear";
+ $("cameraNote").textContent=ja
+  ?toneText("チェックしたカメラ指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。各カテゴリ1つまで（カメラワークだけ複数可）、もう一度押すと解除だにゃん。")
+  :"Checked camera choices are added to the prompt in English and kept through idea conversion. One per category (movement allows multiple); click again to clear.";
+ const sel=cameraSelection();
+ $("cameraCats").innerHTML=CAMERA_CATS.map(c=>
+  `<div class="camcat"><h3>${esc(ja?c.ja:c.en)}</h3><div class="camopts">`+
+  c.opts.map(o=>`<label class="camopt"><input type="checkbox" data-camcat="${c.id}" value="${esc(o[1])}"${(sel[c.id]||[]).includes(o[1])?" checked":""}>${camIcon(c.id,o[1])}${esc(ja?o[0]:o[1])}${ja?`<span class="camen">${esc(o[1])}</span>`:""}</label>`).join("")+
+  `</div></div>`).join("");
+ document.querySelectorAll("#cameraCats input[data-camcat]").forEach(cb=>{
+  cb.addEventListener("change",()=>{
+   const cat=CAMERA_CATS.find(c=>c.id===cb.dataset.camcat);
+   if(cb.checked&&!cat.multi){
+    document.querySelectorAll(`#cameraCats input[data-camcat="${cat.id}"]`)
+     .forEach(x=>{if(x!==cb)x.checked=false});
+   }
+   cameraState={};
+   document.querySelectorAll("#cameraCats input[data-camcat]:checked").forEach(x=>{
+    (cameraState[x.dataset.camcat]=cameraState[x.dataset.camcat]||[]).push(x.value);});
+   saveCamera();renderCameraSummary();
+  });
+ });
+ renderCameraSummary();
+}
+function renderCameraSummary(){
+ const sel=cameraSelection();
+ const terms=CAMERA_CATS.flatMap(c=>sel[c.id]||[]);
+ $("cameraSummary").textContent=!cinemaMode
+  ?(LANG==="ja"?toneText("シネマモードOFF（選択は保持、プロンプトへ入れないにゃん）"):"Cinema mode OFF (choices kept, not added to prompt)")
+  :terms.length
+  ?"CAMERA: "+terms.join(", ")
+  :(LANG==="ja"?toneText("カメラ指定なし（従来どおり生成するにゃん）"):"No camera choices (generates as before)");
+}
+$("cinemaMode").addEventListener("change",()=>{
+ cinemaMode=$("cinemaMode").checked;
+ localStorage.setItem("telaCinemaMode",cinemaMode?"1":"0");
+ renderCamera();});
+$("cameraClear").onclick=()=>{cameraState={};saveCamera();renderCamera();};
+renderCamera();
+document.querySelectorAll("#langBtns button,#themeBtns button").forEach(b=>
+ b.addEventListener("click",()=>setTimeout(renderCamera,0)));
+
 $("upScale").value=localStorage.getItem("telaUpScale")||"2";
 $("upScale").addEventListener("change",()=>localStorage.setItem("telaUpScale",$("upScale").value));
 $("model").value=localStorage.getItem("telaModel")||"";
@@ -2191,7 +2481,7 @@ $("expand").onclick=async()=>{
     seconds:parseFloat($("seconds").value)||5.2,size:$("size").value,
     has_first:!!$("img").files[0],has_last:!!$("last").files[0],
     ref_count:Math.min(8,$("refs").files.length),
-    voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked})});
+    voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked,camera:cameraSelection(),camera_enabled:cinemaMode})});
   const j=await r.json();
   if(!r.ok)throw new Error(j.error||r.status);
   $("prompt").value=j.prompt;
@@ -2286,6 +2576,8 @@ fd.append("keep_audio",$("keepAudio").checked?"1":"0");
 }
 fd.append("voice_audio",$("voiceAudio").checked?"1":"0");
 fd.append("sfx_audio",$("sfxAudio").checked?"1":"0");
+fd.append("camera",JSON.stringify(cameraSelection()));
+fd.append("camera_enabled",cinemaMode?"1":"0");
 fd.append("mode",$("mode").value);
  fd.append("save_dir",$("saveDir").value.trim());
  fd.append("prompt",$("prompt").value);
@@ -2588,7 +2880,8 @@ class H(BaseHTTPRequestHandler):
                     bool(body.get("has_first")), bool(body.get("has_last")),
                     max(0, min(8, int(body.get("ref_count") or 0))),
                     bool(body.get("voice_audio", True)),
-                    bool(body.get("sfx_audio", True)))
+                    bool(body.get("sfx_audio", True)),
+                    parse_camera(body.get("camera")) if body.get("camera_enabled", True) else {})
             except Exception as e:
                 self.send_json({"error": str(e)}, 502); return
             finally:
@@ -2651,7 +2944,7 @@ class H(BaseHTTPRequestHandler):
                    "last_frame": None, "refs": [], "images": [],
                    "mode": "upscale", "guide_video": None,
                    "char_descs": [], "keep_audio": True,
-                   "voice_audio": True, "sfx_audio": True,
+                   "voice_audio": True, "sfx_audio": True, "camera": {},
                    "save_dir": save_dir, "upscale_scale": scale,
                    "upscale_src": src_name, "out_ext": None,
                    "saved_path": None}
@@ -2689,6 +2982,7 @@ class H(BaseHTTPRequestHandler):
         keep_audio = form.getfirst("keep_audio", "1") != "0"
         voice_audio = form.getfirst("voice_audio", "1") != "0"
         sfx_audio = form.getfirst("sfx_audio", "1") != "0"
+        camera = parse_camera(form.getfirst("camera", "")) if form.getfirst("camera_enabled", "1") != "0" else {}
         images, first_name, last_name, ref_names = [], None, None, []
         def add(f, stem):
             data = f["data"]
@@ -2735,13 +3029,15 @@ class H(BaseHTTPRequestHandler):
                "refs": ref_names, "images": [],
                "mode": mode, "guide_video": guide_name,
                "char_descs": char_descs, "keep_audio": keep_audio,
-               "voice_audio": voice_audio, "sfx_audio": sfx_audio,
+               "voice_audio": voice_audio, "sfx_audio": sfx_audio, "camera": camera,
                "save_dir": save_dir, "out_ext": None, "saved_path": None}
         if mode == "identity":
             job["prompt"] = prompt + IDENTITY_LOCK
         elif mode == "v2v":
             job["prompt"] = build_v2v_prompt(prompt, char_descs, keep_audio,
                                              voice_audio, sfx_audio)
+        if camera:
+            job["prompt"] = apply_camera_directive(job["prompt"], camera)
         # 画像とメタを先に保存（サーバー再起動でも待ちジョブを復元できる）
         jdir = JOBS_DIR / jid; jdir.mkdir(parents=True, exist_ok=True)
         for name, data in images:
