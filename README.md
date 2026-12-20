@@ -116,18 +116,31 @@ V2Vで「元動画の音声をそのまま使う」がオンでも、片方を�
 元音声をそのまま使います。チェック状態は日本語指示→プロンプト変換
 にも反映されます。
 
-### カメラ指定チェック（v25）
+### シネマモード：カメラ・効果指定チェック（v26）
 
 プロンプト欄の下の「🎬 シネマモード」をONにすると「🎥 カメラ指定」が現れます（普段はOFFで非表示、状態はブラウザに保存）。OFFの間は選択が残っていてもプロンプトへ組み込みません。ショットサイズ、
-カメラアングル、カメラワーク、レンズ・被写界深度、構図、照明・質感の
-6カテゴリ・全65択を、各項目の小さなSVG図解（人物フレーミング／カメラ位置／矢印／レンズ・構図・照明の模式図、外部画像なし）を見ながらチェックで選ぶだけで、選択した英語用語
+カメラアングル、カメラワーク、レンズ・被写界深度（魚眼・超広角・チルトシフト含む）、構図、照明・質感、
+質感（フィルムグレイン／アナモルフィックレンズフレア／モノクロ等）、
+時間・空気（スローモーション／雨／ネオン照明等）、
+特殊効果（マッチカット／タイムラプス／赤外線風等）の
+9カテゴリ・全93択を、各項目の小さなSVG図解（人物フレーミング／カメラ位置／矢印／レンズ・構図・照明の模式図、外部画像なし）を見ながらチェックで選ぶだけで、選択した英語用語
 （例：`medium close-up`, `low angle`, `slow dolly-in`）が
 `CAMERA:` 行として生成プロンプトへ自動で組み込まれます。
 
-- 各カテゴリ1つまで（カメラワークだけ複数可）。もう一度押すと解除、
+- カメラ系は各カテゴリ1つまで（カメラワークは複数可）。効果系
+  （質感・時間/空気・特殊効果）は複数可。もう一度押すと解除、
   「クリア」で全解除。選択はブラウザに保存されます
-- 日本語指示→Ollama変換でもカメラ指定は保持され、変換結果に含まれます。
-  英語プロンプト直書きでも末尾側へ追記され、重複追記はしません
+- 選んだ効果だけに開始秒／終了秒と強さ（弱め／普通／強め）の入力欄が
+  現れます。空欄は全編（`throughout`）です。例：
+  `EFFECTS: 0-2s: slow motion; 3-5s: anamorphic lens flare (strong); throughout: film grain`
+- 人間が入れた秒数指定（本文中の区間・効果の開始/終了秒）は変換で
+  変更禁止として正確に保持します。秒数指定なしの効果は、本文に場面
+  区間があればOllamaが合う区間へ割り振ることがあり、区間がなければ
+  全編（`throughout`）です。割り振り結果は最終プロンプトの
+  `EFFECTS:` 行で確認できます
+- 日本語指示→Ollama変換の成否に依存せず、変換後にサーバー側で
+  `CAMERA:` / `EFFECTS:` 行を決定的に確定反映します（既存行は置換）。
+  英語プロンプト直書きでも追記され、重複追記はしません
 - 未選択なら従来どおりのプロンプトで生成します
 
 ### 日本語指示→英語プロンプト変換（Ollama、任意）
@@ -434,22 +447,33 @@ source track). The source audio is reused verbatim only when both
 checkboxes and keep-source-audio are on. The checkbox state also
 feeds the Japanese-idea → prompt conversion.
 
-### Camera picker checkboxes (v25)
+### Cinema mode: camera & effect picker (v26)
 
-Turn on “🎬 Cinema mode” under the prompt box to reveal the “🎥 Camera” section (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 65 checkbox
-choices, each with a small inline SVG diagram (framing / camera
-position / arrows / lens, composition and lighting schematics; no
-external images), across six categories — shot size, camera angle, camera
-movement, lens / depth of field, composition, and lighting / look.
-Checked terms (e.g. `medium close-up`, `low angle`, `slow dolly-in`)
-are automatically added to the generation prompt as a `CAMERA:` line.
+Turn on “🎬 Cinema mode” under the prompt box to reveal the “🎥 Camera” section (off and hidden by default; the state is saved in the browser). While off, kept choices are not added to the prompt: 93 checkbox
+choices, each with a small inline SVG diagram (no external images),
+across nine categories — shot size, camera angle, camera movement,
+lens / depth of field (incl. fisheye, ultra-wide, tilt-shift),
+composition, lighting / look, texture (film grain, anamorphic lens
+flare, black and white, …), time / atmosphere (slow motion, rain,
+neon lighting, …), and special effects (match cut, time-lapse,
+infrared look, …). Checked terms are added to the prompt as
+`CAMERA:` / `EFFECTS:` lines.
 
-- One choice per category (camera movement allows multiple); click
-  again to clear one, or use “Clear” for all. Choices are saved in
-  the browser
-- Camera choices are kept through Japanese-idea → Ollama conversion
-  and are also appended to hand-written English prompts, without
-  duplicating an existing `CAMERA:` line
+- Camera categories allow one choice each (movement allows multiple);
+  effect categories allow multiple. Click again to clear one, or use
+  “Clear” for all. Choices are saved in the browser
+- Only selected effects show start/end second and strength
+  (subtle / moderate / strong) inputs; blank means throughout, e.g.
+  `EFFECTS: 0-2s: slow motion; 3-5s: anamorphic lens flare (strong); throughout: film grain`
+- Human-entered seconds (scene ranges in the idea, effect start/end)
+  are locked and preserved exactly through conversion. Effects without
+  a human time assignment may be assigned by Ollama to a fitting scene
+  interval when the prompt has scene ranges, otherwise they stay
+  throughout; the assignment is visible in the final `EFFECTS:` line
+- After Japanese-idea → Ollama conversion, the server deterministically
+  applies the `CAMERA:` / `EFFECTS:` lines (replacing existing ones),
+  regardless of what the conversion returned. Hand-written English
+  prompts get the same treatment, without duplication
 - With nothing checked, prompts generate exactly as before
 
 ### Japanese idea → English prompt (Ollama, optional)

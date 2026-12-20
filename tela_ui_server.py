@@ -514,9 +514,10 @@ CAMERA_OPTIONS = {
                  "orbit shot", "crane up", "crane down", "pan", "tilt",
                  "zoom in", "zoom out", "handheld camera", "Steadicam shot",
                  "rack focus", "whip pan", "dolly zoom"],
-    "lens": ["wide-angle lens", "ultra-wide lens", "normal lens",
+    "lens": ["wide-angle lens", "ultra-wide lens", "fisheye lens", "normal lens",
              "medium telephoto lens", "telephoto lens with lens compression",
-             "shallow depth of field", "deep focus", "anamorphic lens look"],
+             "shallow depth of field", "deep focus", "anamorphic lens look",
+             "tilt-shift miniature effect"],
     "composition": ["rule of thirds", "center framing", "symmetrical composition",
                     "leading lines", "frame within a frame", "negative space",
                     "foreground framing", "looking room"],
@@ -524,13 +525,37 @@ CAMERA_OPTIONS = {
                  "high-key lighting", "low-key lighting", "natural light",
                  "practical lights", "silhouette lighting",
                  "cinematic color grade with film grain"],
+    # v26: 効果カテゴリ（複数選択可・時間指定/強さ可）
+    "texture": ["film grain", "cinematic color grade", "teal and orange color grade",
+                "anamorphic lens flare", "lens flare", "vignette", "bloom",
+                "halation", "black and white", "sepia tone"],
+    "atmosphere": ["slow motion", "motion blur", "fog / haze", "rain", "snow",
+                   "dust particles", "golden hour light", "blue hour light",
+                   "neon lighting", "silhouette backlight"],
+    "special": ["match cut transition", "freeze frame", "time-lapse", "hyperlapse",
+                "split diopter", "infrared look"],
 }
+TIMED_CATS = {"texture", "atmosphere", "special"}
+MULTI_CATS = {"movement", "texture", "atmosphere", "special"}
+EFFECT_STRENGTHS = {"subtle", "moderate", "strong"}
 CAMERA_LABELS = {"shot": "shot size", "angle": "camera angle",
                  "movement": "camera movement", "lens": "lens / depth of field",
-                 "composition": "composition", "lighting": "lighting / look"}
+                 "composition": "composition", "lighting": "lighting / look",
+                 "texture": "texture", "atmosphere": "time / atmosphere",
+                 "special": "special effect"}
+
+def _clean_seconds(v):
+    try:
+        x = float(v)
+    except Exception:
+        return None
+    if x != x or x in (float("inf"), float("-inf")) or x < 0 or x > 30:
+        return None
+    return int(x) if x == int(x) else round(x, 2)
 
 def parse_camera(raw):
-    """クライアントのカメラ選択をホワイトリストで検証して正規化する。"""
+    """クライアントのカメラ/効果選択をホワイトリストで検証して正規化する。
+    効果カテゴリは {term,start,end,strength} 形式（時間は任意・不正値は落とす）。"""
     if not raw:
         return {}
     try:
@@ -542,38 +567,138 @@ def parse_camera(raw):
     out = {}
     for cat, allowed in CAMERA_OPTIONS.items():
         vals = data.get(cat) or []
-        if isinstance(vals, str):
+        if isinstance(vals, (str, dict)):
             vals = [vals]
-        picked = []
+        picked, seen = [], set()
         for v in vals:
-            if v in allowed and v not in picked:
-                picked.append(v)
-        if cat != "movement":
+            if isinstance(v, dict):
+                term = v.get("term")
+            else:
+                term = v
+            if term not in allowed or term in seen:
+                continue
+            seen.add(term)
+            if cat in TIMED_CATS:
+                item = {"term": term}
+                if isinstance(v, dict):
+                    start = _clean_seconds(v.get("start"))
+                    end = _clean_seconds(v.get("end"))
+                    # 不正な時間指定（終了<=開始）は時間だけ落として効果は残す
+                    if start is not None and end is not None and end <= start:
+                        start = end = None
+                    if start is not None:
+                        item["start"] = start
+                    if end is not None:
+                        item["end"] = end
+                    if v.get("strength") in EFFECT_STRENGTHS:
+                        item["strength"] = v["strength"]
+                picked.append(item)
+            else:
+                picked.append(term)
+        if cat not in MULTI_CATS:
             picked = picked[:1]
         if picked:
             out[cat] = picked
     return out
 
+def _term_of(v):
+    return v.get("term") if isinstance(v, dict) else v
+
 def camera_terms(camera):
-    return [t for cat in CAMERA_OPTIONS for t in (camera or {}).get(cat, [])]
+    return [_term_of(t) for cat in CAMERA_OPTIONS
+            for t in (camera or {}).get(cat, [])]
+
+def _fmt_sec(x):
+    return str(int(x)) if float(x) == int(x) else str(x)
+
+def _effect_text(item):
+    if not isinstance(item, dict):
+        return str(item)
+    term = item["term"]
+    if item.get("strength"):
+        term += f" ({item['strength']})"
+    start, end = item.get("start"), item.get("end")
+    if start is not None and end is not None:
+        return f"{_fmt_sec(start)}-{_fmt_sec(end)}s: {term}"
+    if start is not None:
+        return f"from {_fmt_sec(start)}s: {term}"
+    if end is not None:
+        return f"until {_fmt_sec(end)}s: {term}"
+    return f"throughout: {term}"
 
 def camera_line(camera):
     parts = [f"{CAMERA_LABELS[cat]}: {', '.join(camera[cat])}"
-             for cat in CAMERA_OPTIONS if camera.get(cat)]
+             for cat in CAMERA_OPTIONS
+             if cat not in TIMED_CATS and camera.get(cat)]
+    if not parts:
+        return ""
     return ("CAMERA: " + "; ".join(parts) +
             ". Keep these camera choices consistent throughout the clip.")
 
+def effects_line(camera):
+    items = [_effect_text(v) for cat in ("texture", "atmosphere", "special")
+             for v in (camera or {}).get(cat, [])]
+    if not items:
+        return ""
+    return ("EFFECTS: " + "; ".join(items) +
+            ". Apply each effect only during its stated time range "
+            "(no time range = throughout the clip).")
+
+def camera_directive_lines(camera):
+    return [ln for ln in (camera_line(camera), effects_line(camera)) if ln]
+
 def apply_camera_directive(prompt_text, camera):
-    """カメラ指定をプロンプトへ確定反映する。既存CAMERA行は置換し重複させない。"""
+    """カメラ/効果指定をプロンプトへ確定反映する。既存行は置換し重複させない。"""
     if not camera or not camera_terms(camera):
         return prompt_text
-    line = camera_line(camera)
-    if re.search(r"(?m)^CAMERA:.*$", prompt_text):
-        return re.sub(r"(?m)^CAMERA:.*$", line, prompt_text, count=1)
-    if "overall_soundscape:" in prompt_text:
-        return prompt_text.replace("overall_soundscape:",
-                                   line + "\n\noverall_soundscape:", 1)
-    return prompt_text.rstrip() + "\n\n" + line
+    lines = camera_directive_lines(camera)
+    text = re.sub(r"(?m)^(CAMERA|EFFECTS):.*\n?", "", prompt_text).rstrip()
+    block = "\n".join(lines)
+    if "overall_soundscape:" in text:
+        return text.replace("overall_soundscape:",
+                            block + "\n\noverall_soundscape:", 1)
+    return text + "\n\n" + block
+
+def _merge_assigned_effect_times(text, camera):
+    """Ollamaが秒数なし効果へ割り振った区間を拾う。
+    人間が時間指定した効果は変更禁止（割り振り対象外）。"""
+    if not camera:
+        return camera
+    import copy as _copy
+    merged = _copy.deepcopy(camera)
+    m = re.search(r"(?m)^EFFECTS:\s*(.+)$", text or "")
+    if not m:
+        return merged
+    assigns = {}
+    for seg in m.group(1).split(";"):
+        seg = seg.strip()
+        mm = re.match(r"(\d+(?:\.\d+)?)\s*-\s*(\d+(?:\.\d+)?)s:\s*(.+)", seg)
+        if mm:
+            assigns[mm.group(3).strip().lower()] = (float(mm.group(1)), float(mm.group(2)))
+            continue
+        mm = re.match(r"from\s+(\d+(?:\.\d+)?)s:\s*(.+)", seg)
+        if mm:
+            assigns[mm.group(2).strip().lower()] = (float(mm.group(1)), None)
+            continue
+        mm = re.match(r"until\s+(\d+(?:\.\d+)?)s:\s*(.+)", seg)
+        if mm:
+            assigns[mm.group(2).strip().lower()] = (None, float(mm.group(1)))
+    for cat in TIMED_CATS:
+        for item in merged.get(cat, []):
+            if not isinstance(item, dict):
+                continue
+            if item.get("start") is not None or item.get("end") is not None:
+                continue  # 人間の秒数指定は変更禁止
+            for key, (st, en) in assigns.items():
+                if key.startswith(item["term"].lower()):
+                    if st is not None and en is not None and en <= st:
+                        continue
+                    if st is not None:
+                        item["start"] = _clean_seconds(st)
+                    if en is not None:
+                        item["end"] = _clean_seconds(en)
+                    break
+    return merged
 
 def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
                   voice_audio=True, sfx_audio=True, camera=None):
@@ -601,9 +726,19 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
         inputs.append("audio: voice OFF, sound effects OFF - silent video; do not "
                       "describe any dialogue, voice, sound effects, ambient sound or music")
     if camera and camera_terms(camera):
-        inputs.append("mandatory camera choices selected by the user (keep every "
-                      "term verbatim in the final prompt and stage the scene "
-                      "around them): " + camera_line(camera))
+        inputs.append("mandatory camera / effect choices selected by the user: "
+                      + " ".join(camera_directive_lines(camera))
+                      + " RULES: (1) Any seconds / time ranges written by the "
+                      "human in the idea, and any effect with an explicit time "
+                      "range above, are LOCKED - never change, move or drop "
+                      "them; keep them exactly. (2) Effects marked "
+                      "'throughout:' have no human time assignment: if your "
+                      "prompt uses scene time ranges, you MAY assign each such "
+                      "effect to the scene interval it fits best and state it "
+                      "in an EFFECTS line like 'EFFECTS: 0-2s: slow motion; "
+                      "throughout: film grain'; if there are no scene ranges, "
+                      "keep them throughout. (3) Keep every effect term "
+                      "verbatim so the assignment can be read back.")
     user = (f"Duration: {seconds} seconds. Frame size: {size}. "
             f"Inputs: {'; '.join(inputs)}.\n"
             f"User idea in Japanese or English (omitted subjects = the main character):\n{idea}")
@@ -632,7 +767,7 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
              ". The main character must be visible from the first frame, be the "
              "subject of every action verb, wear/use the reference items, and stay "
              "the same person through any transformation. Output ONLY the prompt."}]
-    return apply_camera_directive(text, camera), round(time.time() - t0, 1)
+    return apply_camera_directive(text, _merge_assigned_effect_times(text, camera)), round(time.time() - t0, 1)
 
 
 IDENTITY_LOCK = (
@@ -1666,6 +1801,10 @@ body[data-state="busy"] .mio-face .f-blink,body[data-state="converting"] .mio-fa
 body[data-state="busy"] .mio-face .f-smile,body[data-state="converting"] .mio-face .f-smile,
 body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-face .f-talk{animation:none;opacity:0}
 .mio-face i.face-on{opacity:1!important}
+.effrow{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin:4px 0;font-size:12px}
+.effrow .effname{font-weight:700;min-width:110px}
+.effrow input[type=number]{width:64px}
+.effrow select{width:auto;min-width:110px}
 </style></head><body data-state="idle" data-theme="mio"><div class="mio-sparks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="shell">
 
 <header class="topbar">
@@ -1800,8 +1939,9 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   <div id="cameraBox" style="display:none">
    <div class="camhead"><span class="camtitle">🎥 カメラ指定</span><span class="en" style="font:700 9px ui-monospace,Consolas,monospace;letter-spacing:.2em;color:var(--cyan)">CAMERA</span>
     <button id="cameraClear" type="button">クリア</button></div>
-   <div class="note" id="cameraNote" style="margin-top:6px">チェックしたカメラ指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。各カテゴリ1つまで（カメラワークだけ複数可）、もう一度押すと解除だにゃん。</div>
+   <div class="note" id="cameraNote" style="margin-top:6px">チェックしたカメラ・効果指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。効果（質感・時間/空気・特殊）は複数可で、選んだ効果だけ開始秒/終了秒と強さを指定できるにゃん（空欄=全編）。</div>
    <div id="cameraCats"></div>
+   <div id="effectTiming"></div>
    <div id="cameraSummary"></div>
   </div>
   <div class="row">
@@ -1847,7 +1987,7 @@ body[data-state="busy"] .mio-face .f-talk,body[data-state="converting"] .mio-fac
   過去ジョブは新しい5件だけ表示し、それより古い分は折り畳まれるにゃん。サーバーを再起動すると投入ジョブ（履歴・キュー）はクリアされるにゃん（保存先フォルダへコピー済みの完成ファイルは残るにゃん）。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v25 CAMERA PICKER + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v26 CINEMA EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -2292,9 +2432,10 @@ const CAMERA_CATS=[
   ["手持ち","handheld camera"],["ステディカム","Steadicam shot"],["ピント移動","rack focus"],
   ["高速パン","whip pan"],["ドリーズーム","dolly zoom"]]},
  {id:"lens",ja:"レンズ・被写界深度",en:"Lens / depth of field",multi:false,opts:[
-  ["広角","wide-angle lens"],["超広角","ultra-wide lens"],["標準","normal lens"],
+  ["広角","wide-angle lens"],["超広角","ultra-wide lens"],["魚眼","fisheye lens"],["標準","normal lens"],
   ["中望遠","medium telephoto lens"],["望遠圧縮","telephoto lens with lens compression"],
-  ["背景ぼかし","shallow depth of field"],["全焦点","deep focus"],["アナモルフィック","anamorphic lens look"]]},
+  ["背景ぼかし","shallow depth of field"],["全焦点","deep focus"],["アナモルフィック","anamorphic lens look"],
+  ["チルトシフト","tilt-shift miniature effect"]]},
  {id:"composition",ja:"構図",en:"Composition",multi:false,opts:[
   ["三分割","rule of thirds"],["中央","center framing"],["左右対称","symmetrical composition"],
   ["誘導線","leading lines"],["枠の中の枠","frame within a frame"],["余白多め","negative space"],
@@ -2304,6 +2445,18 @@ const CAMERA_CATS=[
   ["明るい","high-key lighting"],["暗い影多め","low-key lighting"],["自然光","natural light"],
   ["画面内の灯り","practical lights"],["シルエット","silhouette lighting"],
   ["映画色調・粒子","cinematic color grade with film grain"]]},
+ {id:"texture",ja:"質感（複数可）",en:"Texture (multiple)",multi:true,timed:true,opts:[
+  ["フィルムグレイン","film grain"],["シネマティックカラー","cinematic color grade"],
+  ["ティール&オレンジ","teal and orange color grade"],["アナモルフィックフレア","anamorphic lens flare"],
+  ["レンズフレア","lens flare"],["ビネット","vignette"],["ブルーム","bloom"],
+  ["ハレーション","halation"],["モノクロ","black and white"],["セピア","sepia tone"]]},
+ {id:"atmosphere",ja:"時間・空気（複数可）",en:"Time / atmosphere (multiple)",multi:true,timed:true,opts:[
+  ["スローモーション","slow motion"],["モーションブラー","motion blur"],["フォグ/ヘイズ","fog / haze"],
+  ["雨","rain"],["雪","snow"],["塵の粒子","dust particles"],["ゴールデンアワー","golden hour light"],
+  ["ブルーアワー","blue hour light"],["ネオン照明","neon lighting"],["シルエット逆光","silhouette backlight"]]},
+ {id:"special",ja:"特殊効果（複数可）",en:"Special effects (multiple)",multi:true,timed:true,opts:[
+  ["マッチカット","match cut transition"],["フリーズ","freeze frame"],["タイムラプス","time-lapse"],
+  ["ハイパーラプス","hyperlapse"],["スプリットディオプター","split diopter"],["赤外線風","infrared look"]]},
 ];
 
 /* v25 camera icons: lightweight inline SVG diagrams (no external images) */
@@ -2368,6 +2521,8 @@ function camIcon(cat,val){
   if(val.includes("shallow"))return S(`<circle cx="14" cy="14" r="6"/><circle cx="30" cy="9" r="4" opacity=".45"/><circle cx="32" cy="20" r="5" opacity=".3"/>`);
   if(val.includes("deep"))return S(`<circle cx="10" cy="14" r="4"/><circle cx="21" cy="14" r="4"/><circle cx="32" cy="14" r="4"/><path d="M4 24 H36"/>`);
   if(val.includes("anamorphic"))return S(`<ellipse cx="20" cy="14" rx="15" ry="7"/><path d="M2 14 H38"/>`);
+  if(val.includes("fisheye"))return S(`<circle cx="20" cy="14" r="11"/><path d="M9 14 Q20 6 31 14 Q20 22 9 14Z"/><circle cx="20" cy="14" r="2.5"/>`);
+  if(val.includes("tilt-shift"))return S(`<path d="M3 10 H37 M3 18 H37" stroke-dasharray="3 3"/>${person(20,8,.6)}`);
   const wide=val.includes("ultra")?16:val.includes("wide")?13:val.includes("telephoto lens with")?5:val.includes("medium telephoto")?7:10;
   return S(`<circle cx="13" cy="14" r="7"/><circle cx="13" cy="14" r="3"/><path d="M19 11 L37 ${14-wide} M19 17 L37 ${14+wide}"/>`);
  }
@@ -2381,6 +2536,31 @@ function camIcon(cat,val){
   if(val==="negative space")return S(frame+person(31,15,.55));
   if(val==="foreground framing")return S(frame+`<circle cx="8" cy="18" r="7" opacity=".55"/>${person(28,6,.7)}`);
   return S(frame+person(11,6,.7)+arrow(17,9,33,9));
+ }
+ if(cat==="texture"||cat==="atmosphere"||cat==="special"){
+  const p=person(20,7,.72);
+  if(val.includes("flare"))return S(p+`<path d="M2 14 H38 M8 8 L32 20 M32 8 L8 20"/><circle cx="20" cy="14" r="3"/>`);
+  if(val==="film grain")return S(`<rect x="3" y="3" width="34" height="22"/>`+[[9,8],[16,18],[24,9],[31,19],[13,13],[28,14]].map(q=>`<circle cx="${q[0]}" cy="${q[1]}" r="1.1" fill="currentColor"/>`).join(""));
+  if(val.includes("color grade"))return S(`<rect x="3" y="3" width="16" height="22"/><rect x="21" y="3" width="16" height="22" fill="currentColor" opacity=".35"/>`);
+  if(val==="vignette")return S(`<rect x="3" y="2" width="34" height="24" fill="currentColor" opacity=".3"/><ellipse cx="20" cy="14" rx="10" ry="7" fill="none"/>`+p);
+  if(val==="bloom"||val==="halation")return S(`<circle cx="20" cy="13" r="5"/><circle cx="20" cy="13" r="9" opacity=".55"/><circle cx="20" cy="13" r="12" opacity=".3"/>`);
+  if(val==="black and white")return S(`<rect x="3" y="3" width="17" height="22" fill="currentColor"/><rect x="20" y="3" width="17" height="22"/>`);
+  if(val==="sepia tone")return S(`<rect x="3" y="3" width="34" height="22" fill="currentColor" opacity=".4"/>`+p);
+  if(val==="slow motion")return S(p+`<path d="M5 23 H30"/><path d="M30 23 l-4 -2 M30 23 l-4 2"/><circle cx="33" cy="8" r="4"/><path d="M33 8 V5 M33 8 L35 9"/>`);
+  if(val==="motion blur")return S(`<path d="M3 9 H18 M3 14 H20 M3 19 H18"/>`+person(27,7,.72));
+  if(val==="fog / haze")return S(p+`<path d="M3 18 Q12 15 20 18 T37 18 M3 23 Q12 20 20 23 T37 23"/>`);
+  if(val==="rain")return S(p+`<path d="M8 3 L6 9 M16 3 L14 9 M24 3 L22 9 M32 3 L30 9"/>`);
+  if(val==="snow")return S(p+[[8,6],[16,4],[25,7],[33,5],[12,11],[30,12]].map(q=>`<path d="M${q[0]-2} ${q[1]} H${q[0]+2} M${q[0]} ${q[1]-2} V${q[1]+2}"/>`).join(""));
+  if(val==="dust particles")return S(p+[[8,7],[14,12],[28,6],[33,15],[10,20]].map(q=>`<circle cx="${q[0]}" cy="${q[1]}" r="1.2" fill="currentColor"/>`).join(""));
+  if(val.includes("hour"))return S(`<circle cx="20" cy="17" r="6"/><path d="M3 24 H37 M20 5 V8 M9 9 L11 12 M31 9 L29 12"/>`);
+  if(val==="neon lighting")return S(`<rect x="6" y="5" width="28" height="15" rx="3"/><path d="M11 12 H29 M11 16 H23"/>`+person(20,15,.45));
+  if(val==="silhouette backlight")return S(`<circle cx="20" cy="8" r="5"/>${person(20,10,.8)}`);
+  if(val==="match cut transition")return S(`<circle cx="12" cy="14" r="7"/><rect x="25" y="7" width="11" height="14"/>`+arrow(19,14,24,14));
+  if(val==="freeze frame")return S(p+`<path d="M31 5 V19 M26 8 L36 8"/>`);
+  if(val.includes("lapse"))return S(`<circle cx="14" cy="14" r="8"/><path d="M14 14 V8 M14 14 L19 16"/>`+arrow(25,20,35,20));
+  if(val==="split diopter")return S(`<path d="M20 2 V26"/><circle cx="10" cy="14" r="5"/><circle cx="30" cy="14" r="3"/>`);
+  if(val==="infrared look")return S(`<circle cx="31" cy="7" r="4"/><path d="M8 25 V14 M4 18 Q8 10 12 18 M20 25 V12 M15 17 Q20 8 25 17"/>`);
+  return S(p);
  }
  // lighting
  const sun=(x,y)=>`<circle cx="${x}" cy="${y}" r="3.4"/><path d="M${x-6} ${y} H${x-4.5} M${x+4.5} ${y} H${x+6} M${x} ${y-6} V${y-4.5} M${x} ${y+4.5} V${y+6}"/>`;
@@ -2397,16 +2577,33 @@ function camIcon(cat,val){
 let cinemaMode=localStorage.getItem("telaCinemaMode")==="1";
 let cameraState={};
 try{cameraState=JSON.parse(localStorage.getItem("telaCamera")||"{}")}catch(e){cameraState={}}
+function _camTerm(v){return (v&&typeof v==="object")?v.term:v}
 function cameraSelection(){
  if(!cinemaMode)return {};
  const out={};
  CAMERA_CATS.forEach(c=>{
-  const vals=(cameraState[c.id]||[]).filter(v=>c.opts.some(o=>o[1]===v));
+  const raw=(cameraState[c.id]||[]).filter(v=>c.opts.some(o=>o[1]===_camTerm(v)));
+  const vals=c.timed?raw.map(v=>{
+    const it={term:_camTerm(v)};
+    if(v&&typeof v==="object"){
+      if(v.start!==undefined&&v.start!=="")it.start=Number(v.start);
+      if(v.end!==undefined&&v.end!=="")it.end=Number(v.end);
+      if(v.strength)it.strength=v.strength;
+    }
+    return it;
+  }):raw.map(_camTerm);
   if(vals.length)out[c.id]=c.multi?vals:vals.slice(0,1);
  });
  return out;
 }
-function saveCamera(){cameraState=cameraSelection();
+function saveCamera(){
+ // OFF時も選択保持のため cinemaMode に依らず cameraState を保存する
+ const keep={};
+ CAMERA_CATS.forEach(c=>{
+  const raw=(cameraState[c.id]||[]).filter(v=>c.opts.some(o=>o[1]===_camTerm(v)));
+  if(raw.length)keep[c.id]=c.multi?raw:raw.slice(0,1);
+ });
+ cameraState=keep;
  localStorage.setItem("telaCamera",JSON.stringify(cameraState));}
 function renderCamera(){
  const ja=LANG==="ja";
@@ -2417,12 +2614,12 @@ function renderCamera(){
  document.querySelector("#cameraBox .camtitle").textContent=ja?"🎥 カメラ指定":"🎥 Camera";
  $("cameraClear").textContent=ja?"クリア":"Clear";
  $("cameraNote").textContent=ja
-  ?toneText("チェックしたカメラ指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。各カテゴリ1つまで（カメラワークだけ複数可）、もう一度押すと解除だにゃん。")
-  :"Checked camera choices are added to the prompt in English and kept through idea conversion. One per category (movement allows multiple); click again to clear.";
+  ?toneText("チェックしたカメラ・効果指定が英語でプロンプトへ自動で入るにゃん。日本語変換でも保持されるにゃん。効果（質感・時間/空気・特殊）は複数可で、選んだ効果だけ開始秒/終了秒と強さを指定できるにゃん（空欄=全編）。")
+  :"Checked camera/effect choices are added to the prompt in English and kept through idea conversion. Effects allow multiple choices with optional start/end seconds and strength (blank = throughout).";
  const sel=cameraSelection();
  $("cameraCats").innerHTML=CAMERA_CATS.map(c=>
   `<div class="camcat"><h3>${esc(ja?c.ja:c.en)}</h3><div class="camopts">`+
-  c.opts.map(o=>`<label class="camopt"><input type="checkbox" data-camcat="${c.id}" value="${esc(o[1])}"${(sel[c.id]||[]).includes(o[1])?" checked":""}>${camIcon(c.id,o[1])}${esc(ja?o[0]:o[1])}${ja?`<span class="camen">${esc(o[1])}</span>`:""}</label>`).join("")+
+  c.opts.map(o=>`<label class="camopt"><input type="checkbox" data-camcat="${c.id}" value="${esc(o[1])}"${(sel[c.id]||[]).map(_camTerm).includes(o[1])?" checked":""}>${camIcon(c.id,o[1])}${esc(ja?o[0]:o[1])}${ja?`<span class="camen">${esc(o[1])}</span>`:""}</label>`).join("")+
   `</div></div>`).join("");
  document.querySelectorAll("#cameraCats input[data-camcat]").forEach(cb=>{
   cb.addEventListener("change",()=>{
@@ -2431,22 +2628,73 @@ function renderCamera(){
     document.querySelectorAll(`#cameraCats input[data-camcat="${cat.id}"]`)
      .forEach(x=>{if(x!==cb)x.checked=false});
    }
+   const prev={};
+   CAMERA_CATS.filter(c=>c.timed).forEach(c=>(cameraState[c.id]||[]).forEach(v=>{
+     if(v&&typeof v==="object")prev[c.id+"|"+v.term]=v;}));
    cameraState={};
    document.querySelectorAll("#cameraCats input[data-camcat]:checked").forEach(x=>{
-    (cameraState[x.dataset.camcat]=cameraState[x.dataset.camcat]||[]).push(x.value);});
-   saveCamera();renderCameraSummary();
+    const c=CAMERA_CATS.find(k=>k.id===x.dataset.camcat);
+    const val=c.timed?(prev[x.dataset.camcat+"|"+x.value]||{term:x.value}):x.value;
+    (cameraState[x.dataset.camcat]=cameraState[x.dataset.camcat]||[]).push(val);});
+   saveCamera();renderEffectTiming();renderCameraSummary();
   });
  });
+ renderEffectTiming();
  renderCameraSummary();
+}
+function renderEffectTiming(){
+ const ja=LANG==="ja";
+ const rows=[];
+ CAMERA_CATS.filter(c=>c.timed).forEach(c=>{
+  (cameraState[c.id]||[]).forEach(v=>{
+   const term=_camTerm(v), o=c.opts.find(x=>x[1]===term);
+   const it=(v&&typeof v==="object")?v:{term};
+   rows.push(`<div class="effrow" data-effcat="${c.id}" data-effterm="${esc(term)}">
+    <span class="effname">${esc(ja&&o?o[0]:term)}</span>
+    <label>${ja?"開始":"from"} <input type="number" min="0" max="30" step="0.5" class="effstart" value="${it.start??""}" placeholder="0"></label>
+    <label>${ja?"終了":"to"} <input type="number" min="0" max="30" step="0.5" class="effend" value="${it.end??""}" placeholder="${ja?"全編":"end"}">s</label>
+    <select class="effstrength">
+     <option value="">${ja?"強さ任意":"strength"}</option>
+     <option value="subtle"${it.strength==="subtle"?" selected":""}>${ja?"弱め":"subtle"}</option>
+     <option value="moderate"${it.strength==="moderate"?" selected":""}>${ja?"普通":"moderate"}</option>
+     <option value="strong"${it.strength==="strong"?" selected":""}>${ja?"強め":"strong"}</option>
+    </select></div>`);
+  });
+ });
+ $("effectTiming").innerHTML=rows.length
+  ?`<div class="camcat"><h3>${ja?"効果の時間指定（空欄=全編）":"Effect timing (blank = throughout)"}</h3>${rows.join("")}</div>`:"";
+ document.querySelectorAll("#effectTiming .effrow").forEach(row=>{
+  const upd=()=>{
+   const cat=row.dataset.effcat, term=row.dataset.effterm;
+   const st=row.querySelector(".effstart").value, en=row.querySelector(".effend").value;
+   const it={term};
+   if(st!=="")it.start=Number(st);
+   if(en!=="")it.end=Number(en);
+   const str=row.querySelector(".effstrength").value;
+   if(str)it.strength=str;
+   cameraState[cat]=(cameraState[cat]||[]).map(v=>_camTerm(v)===term?it:v);
+   saveCamera();renderCameraSummary();
+  };
+  row.querySelectorAll("input,select").forEach(el=>el.addEventListener("change",upd));
+ });
 }
 function renderCameraSummary(){
  const sel=cameraSelection();
- const terms=CAMERA_CATS.flatMap(c=>sel[c.id]||[]);
+ const camTerms=CAMERA_CATS.filter(c=>!c.timed).flatMap(c=>sel[c.id]||[]);
+ const eff=CAMERA_CATS.filter(c=>c.timed).flatMap(c=>(sel[c.id]||[]).map(it=>{
+   let t=it.term+(it.strength?` (${it.strength})`:"");
+   if(it.start!==undefined&&it.end!==undefined)return `${it.start}-${it.end}s: ${t}`;
+   if(it.start!==undefined)return `from ${it.start}s: ${t}`;
+   if(it.end!==undefined)return `until ${it.end}s: ${t}`;
+   return `throughout: ${t}`;
+ }));
+ const lines=[];
+ if(camTerms.length)lines.push("CAMERA: "+camTerms.join(", "));
+ if(eff.length)lines.push("EFFECTS: "+eff.join("; "));
  $("cameraSummary").textContent=!cinemaMode
   ?(LANG==="ja"?toneText("シネマモードOFF（選択は保持、プロンプトへ入れないにゃん）"):"Cinema mode OFF (choices kept, not added to prompt)")
-  :terms.length
-  ?"CAMERA: "+terms.join(", ")
-  :(LANG==="ja"?toneText("カメラ指定なし（従来どおり生成するにゃん）"):"No camera choices (generates as before)");
+  :lines.length?lines.join(" / ")
+  :(LANG==="ja"?toneText("カメラ・効果指定なし（従来どおり生成するにゃん）"):"No camera/effect choices (generates as before)");
 }
 $("cinemaMode").addEventListener("change",()=>{
  cinemaMode=$("cinemaMode").checked;
