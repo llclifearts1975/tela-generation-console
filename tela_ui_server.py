@@ -177,6 +177,9 @@ if not FFPROBE_OK:
           "一部省略されます。", flush=True)
 BIND = os.environ.get("TELA_UI_BIND", "100.116.77.82")
 PORT = int(os.environ.get("TELA_UI_PORT", "8766"))
+APP_ID = "tela-generation-console"  # ランチャーが別アプリと区別するための識別子
+ACTUAL_BIND = None  # 実際にバインドしたアドレス（起動時に確定）
+ACTUAL_PORT = None  # 実際にバインドしたポート（起動時に確定）
 MOCK = os.environ.get("TELA_UI_MOCK") == "1"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_EXE = os.environ.get("OLLAMA_EXE",
@@ -6761,7 +6764,7 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "public, max-age=86400")
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path == "/health":
-            self.send_json({"ok": True, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
+            self.send_json({"ok": True, "app": APP_ID, "port": ACTUAL_PORT, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
         if u.path == "/api/status":
             self.send_json(busy_status()); return
         if u.path == "/api/lora-presets":
@@ -7578,6 +7581,12 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"id": jid, "status": "queued",
                         "position": position, "ahead": ahead})
 
+class _Server(ThreadingHTTPServer):
+    # WindowsではSO_REUSEADDR有効だと使用中ポートにもbindできてしまい、
+    # 別アプリとポートを共有してフォールバックが働かない。無効化して検出する。
+    allow_reuse_address = False
+    daemon_threads = True
+
 def _start_server():
     """8766が使用中なら空きポートへ自動フォールバックし、実際のURLを表示。
     環境変数 TELA_UI_PORT で希望ポートを変更可能。"""
@@ -7586,7 +7595,7 @@ def _start_server():
     for bind in binds:
         for port in range(PORT, PORT + 21):
             try:
-                srv = ThreadingHTTPServer((bind, port), H)
+                srv = _Server((bind, port), H)
             except OSError as e:
                 last_err = e
                 continue
@@ -7597,6 +7606,18 @@ def _start_server():
             if bind != BIND:
                 print(f"[Tela] {BIND} にバインドできないため {bind} で起動します。",
                       flush=True)
+            global ACTUAL_BIND, ACTUAL_PORT
+            ACTUAL_BIND, ACTUAL_PORT = bind, port
+            # ランチャーが実際の起動URLを受け取れるよう書き出す。
+            # 8766が別アプリに使われていても、ランチャーはこの実ポートを開ける。
+            try:
+                (BASE / "tela_ui_runtime.json").write_text(json.dumps({
+                    "app": APP_ID, "bind": bind, "port": port,
+                    "url": f"http://{bind}:{port}/",
+                    "pid": os.getpid(), "boot_id": BOOT_ID,
+                }), encoding="utf-8")
+            except Exception as e:
+                print(f"[Tela] runtime file write failed: {e}", flush=True)
             print(f"Tela Generation Console http://{bind}:{port}/ "
                   f"mock={MOCK} queued={len(queue_ids)} "
                   f"ffmpeg={FFMPEG if FFMPEG_OK else '未検出'}", flush=True)

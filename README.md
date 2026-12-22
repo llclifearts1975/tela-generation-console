@@ -878,3 +878,17 @@ ComfyUI does not need to be installed — you only need the model files
 - If port 8766 is already in use by another app, the server now falls
   back to a free port automatically and prints the actual URL. A
   preferred port can be set with the `TELA_UI_PORT` environment variable.
+
+## v64 ランチャーの実URL確認 (2026-12-22)
+
+- サーバーは実際にバインドしたポートを `tela_ui_runtime.json` に書き出し、`/health` に識別子 `app: tela-generation-console` と実ポートを返す。
+- ランチャー (`launch_tela_generation_console.bat` → `launch_tela.ps1`) は実URLを受け取り、`/health` の識別子でTela自身の応答か確認してからブラウザを開く。8766を別アプリが使用中でも、別アプリは開かずTelaのフォールバックポートを開く。
+- Windows実機で3パターン検証済み: 通常起動 / Tela起動済み / 別アプリが8766使用中。
+- あわせて、Windowsで使用中ポートへbindできてしまう問題を避けるため `allow_reuse_address` を無効化。
+
+## v64 Launcher actual-URL verification (2026-12-22)
+
+- The server writes its actual bound port to `tela_ui_runtime.json`; `/health` returns `app: tela-generation-console` and the actual port.
+- The launcher (`launch_tela_generation_console.bat` -> `launch_tela.ps1`) receives the actual URL and verifies via `/health` that the responder is Tela itself before opening the browser. If another app occupies 8766, that app is never opened; Tela's fallback port is opened instead.
+- Verified on Windows in three patterns: normal start / Tela already running / another app occupying 8766.
+- Also disabled `allow_reuse_address` so an in-use port is reliably detected on Windows.
