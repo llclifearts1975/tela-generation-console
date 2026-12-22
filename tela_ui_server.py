@@ -13,16 +13,114 @@ import urllib.request
 BASE = Path(__file__).resolve().parent
 JOBS_DIR = BASE / "jobs"; JOBS_DIR.mkdir(exist_ok=True)
 PROJECTS_DIR = BASE / "projects"; PROJECTS_DIR.mkdir(exist_ok=True)  # v38: 再起動でも消えない
+# v62: 詳細設定（汎用マルチLoRAプリセット）。初期プリセットは空。
+LORA_PRESETS_FILE = BASE / "lora_presets.json"
+_lora_lock = threading.Lock()
+_lora_compat_cache = {}
+
+def _lora_compat(name, path=None):
+    """ファイル名ヒント＋safetensorsヘッダのメタデータで対象を判定。
+    戻り値: (compat, reason) compat=fl2va/ref2va/image/other/unknown。
+    判定できないものは unknown（選択可能のまま）。"""
+    low = name.lower()
+    meta = ""
+    if path is not None:
+        try:
+            st = path.stat()
+            key = (str(path), st.st_size, int(st.st_mtime))
+            if key in _lora_compat_cache:
+                return _lora_compat_cache[key]
+            with open(path, "rb") as f:
+                head = f.read(8)
+                if len(head) == 8:
+                    n = int.from_bytes(head, "little")
+                    if 0 < n <= 64 * 1024 * 1024:
+                        hdr = json.loads(f.read(n).decode("utf-8", "replace"))
+                        meta = json.dumps(hdr.get("__metadata__") or {},
+                                          ensure_ascii=False).lower()
+            result = _lora_compat_hint(low, meta)
+            _lora_compat_cache[key] = result
+            return result
+        except Exception:
+            pass
+    return _lora_compat_hint(low, meta)
+
+def _lora_compat_hint(low, meta):
+    hay = low + " " + meta
+    if "p-h3-image" in hay or "ph3-image" in hay:
+        return "image", "画像用"
+    if "ref2va" in hay or "ref2v" in hay:
+        return "ref2va", "Ref2VA用"
+    if "fl2va" in hay or "fl2v" in hay:
+        return "fl2va", "FL2VA用"
+    for tag in ("wan2", "wan_2", "ltx", "sdxl", "sd1.5", "sd15", "flux"):
+        if tag in low:
+            return "other", "他モデル用"
+    return "unknown", "不明"
+
+def list_lora_files():
+    """models/loras 内の .safetensors 一覧（互換判定付き）。"""
+    d = Path(MODELS) / "loras"
+    out = []
+    try:
+        files = sorted(d.glob("*.safetensors"),
+                       key=lambda x: x.name.casefold()) if d.is_dir() else []
+    except OSError:
+        files = []
+    for f in files:
+        compat, reason = _lora_compat(f.name, f)
+        out.append({"name": f.name, "compat": compat, "reason": reason})
+    return out
+
+def clean_lora_entries(raw):
+    """LoRA指定を正規化。ファイル名は loras 直下の .safetensors のみ許可。"""
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw or "[]")
+        except Exception:
+            raw = []
+    out = []
+    for e in (raw or [])[:8]:
+        if not isinstance(e, dict):
+            continue
+        name = str(e.get("file") or "").strip()
+        if (not name.lower().endswith(".safetensors") or "/" in name
+                or "\\" in name or ":" in name or name in (".", "..")):
+            continue
+        try:
+            strength = float(e.get("strength", 1.0))
+        except (TypeError, ValueError):
+            strength = 1.0
+        strength = round(max(-2.0, min(2.0, strength)), 2)
+        out.append({"file": name, "strength": strength,
+                    "enabled": bool(e.get("enabled", True))})
+    return out
+
+def load_lora_presets():
+    try:
+        data = json.loads(LORA_PRESETS_FILE.read_text(encoding="utf-8"))
+        if isinstance(data, dict):
+            return {str(k)[:80]: clean_lora_entries(v)
+                    for k, v in data.items()}
+    except Exception:
+        pass
+    return {}
+
+def save_lora_presets(presets):
+    tmp = LORA_PRESETS_FILE.with_suffix(".json.tmp")
+    tmp.write_text(json.dumps(presets, ensure_ascii=False, indent=1),
+                   encoding="utf-8")
+    tmp.replace(LORA_PRESETS_FILE)
 TELA_EXE = os.environ.get("TELA_EXE", r"D:\tela\bin\tela.exe")
 MODELS = os.environ.get("TELA_MODELS", r"D:\ComfyUI_windows_portable\ComfyUI\models")
 FFMPEG = os.environ.get("TELA_FFMPEG", r"D:\H3-Creator-Studio\bin\ffmpeg.exe")
 FFPROBE = os.environ.get("TELA_FFPROBE", r"D:\H3-Creator-Studio\bin\ffprobe.exe")
-BIND = os.environ.get("TELA_UI_BIND", "127.0.0.1")
+BIND = os.environ.get("TELA_UI_BIND", "100.116.77.82")
 PORT = int(os.environ.get("TELA_UI_PORT", "8766"))
 MOCK = os.environ.get("TELA_UI_MOCK") == "1"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
 OLLAMA_EXE = os.environ.get("OLLAMA_EXE",
-    "ollama")
+    r"C:\Users\llcli\AppData\Local\Programs\Ollama\ollama.exe")
 OLLAMA_DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "jaahas/qwen3.5-uncensored:9b")
 # アップスケール: Real-CUGAN (nihui版 ncnn-vulkan, MIT) アニメ向け
 REALCUGAN = os.environ.get("TELA_REALCUGAN",
@@ -264,6 +362,7 @@ def _save_meta(job):
                  "storyboard", "ollama_model", "vram_budget", "dialogue", "gpu_device",
                  "qc_feedback", "extend_from", "chain_id", "chain_index",
                  "seam_qc", "concat_segments", "extend_info", "identity_chain",
+                 "loras", "lora_preset",
                  "external_source")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
                                      encoding="utf-8")
@@ -2220,6 +2319,12 @@ def run_job(job):
                     cmd += ["--ref-tokens", "full"]
                 audio = ("none" if not voice_audio and not sfx_audio
                          else "generate")
+            # v62: 詳細設定の追加LoRA（Turbo LoRAは別枠で常時適用のまま）
+            for _le in clean_lora_entries(job.get("loras") or []):
+                if _le["enabled"] and _le["strength"] != 0:
+                    cmd += ["--lora", f"{_le['file']}:{_le['strength']:g}"]
+                    job["log"].append(
+                        f"追加LoRA: {_le['file']} 強度{_le['strength']:g}")
             cmd += ["--size", job["size"], "--frames", str(job["frames"]),
                    "--seed", str(job["seed"]), "--audio", audio,
                    "--vram-budget", vram_budget, "--preview", "off", "--offline",
@@ -2859,7 +2964,7 @@ def _extend_job(src, prev_id, chain, index, prompt, seconds, seed,
     job = {k: src.get(k) for k in
            ("size", "refs", "voice_audio", "sfx_audio", "camera",
             "save_dir", "project_id", "idea", "ollama_model", "gpu_device",
-            "identity_chain")}
+            "identity_chain", "loras", "lora_preset")}
     frames = int(round(seconds * 24))
     full = (prompt or "").strip()
     if "CONTINUATION (this clip continues" not in full:
@@ -4251,6 +4356,16 @@ label{overflow:hidden;text-overflow:ellipsis}
 label:has(input),label:has(select){overflow:visible}
 .note{line-height:1.45}
 select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+/* v62: 詳細設定（マルチLoRA） */
+#loraBox{margin-top:14px;border:1px solid var(--line2);background:rgba(127,127,127,.07);padding:12px}
+.lorarow{display:grid;grid-template-columns:minmax(0,1fr) 150px 64px auto auto auto auto;gap:8px;align-items:center;margin-top:8px}
+.lorarow select{min-width:0;width:100%}
+.lorarow input[type=range]{width:100%}
+.loraval{font:700 13px ui-monospace,Consolas,monospace;text-align:right}
+.lorabtn{width:auto;padding:7px 10px;font-size:12px;background:rgba(127,127,127,.16);color:var(--text);border:1px solid var(--line2);border-radius:8px}
+.lorarow.incompat{opacity:.45}
+.lorareason{font-size:11px;color:var(--muted)}
+@media(max-width:760px){.lorarow{grid-template-columns:minmax(0,1fr) 110px 56px auto auto auto auto}}
 </style></head><body data-state="idle" data-theme="mio"><div class="mio-sparks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="shell">
 
 <header class="topbar">
@@ -4293,6 +4408,9 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   <button type="button" id="saveDirBrowse">📁 選択</button>
   <button type="button" id="saveDirClear">クリア</button></div>
   <span id="saveNote">完成品もここへ保存にゃん</span></div>
+ <div class="setgroup"><span class="tlabel">🛠 ADVANCED / 詳細設定</span>
+  <label style="font-weight:400;margin:0"><input id="advancedMode" type="checkbox"> 詳細設定（マルチLoRA）</label>
+  <span class="note" style="margin:0">ONの間だけ生成画面にLoRAパネルが出るにゃん</span></div>
 </div>
 
 
@@ -4436,6 +4554,18 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
    </div>
    <div id="projStatus" class="note"></div>
   </div>
+  <div id="loraBox" style="display:none">
+   <div class="sbhead"><span class="sbtitle">🛠 マルチLoRA</span><span class="note" id="loraTarget" style="margin:0"></span></div>
+   <div class="projrow"><select id="loraPreset"><option value="">プリセットを選択</option></select>
+    <button id="loraPresetLoad" type="button">📂 読込</button></div>
+   <div class="projrow"><input id="loraPresetName" type="text" placeholder="プリセット名">
+    <button id="loraPresetSave" type="button">💾 保存</button></div>
+   <div class="sbtools"><button id="loraPresetDelete" type="button">🗑 プリセット削除</button>
+    <button id="loraAdd" type="button">＋ LoRAを追加</button>
+    <button id="loraRefresh" type="button">↻ 一覧更新</button></div>
+   <div id="loraRows"></div>
+   <div id="loraStatus" class="note"></div>
+  </div>
   <div class="row">
    <div><label>サイズ<span class="en">SIZE</span></label>
     <select id="size"><option>1024x576</option><option>1280x704</option><option>768x768</option><option>576x1024</option></select></div>
@@ -4501,7 +4631,7 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   <div class="note">目安：<b>1024×576・5.2秒で約130秒</b>。キュー最大20件にゃん。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v61 STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v62 MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -4571,6 +4701,12 @@ function pickLang(v){if(!v)return null;v=String(v);
 let LANG=pickLang(new URLSearchParams(location.search).get("lang"))
  ||pickLang(localStorage.getItem("telaLang"))||pickLang(navigator.language)||"ja";
 const EN_MAP=[
+ ["詳細設定（マルチLoRA）","Advanced (multi-LoRA)"],["ONの間だけ生成画面にLoRAパネルが出るにゃん","LoRA panel shows only while ON"],
+ ["🛠 マルチLoRA","🛠 Multi-LoRA"],["プリセットを選択","Select preset"],["プリセット名","Preset name"],
+ ["🗑 プリセット削除","🗑 Delete preset"],["＋ LoRAを追加","＋ Add LoRA"],["ファイルを選択","Select file"],
+ ["現在の対象: ","Current target: "],["（合わないLoRAはグレーアウト、不明は選択可）"," (incompatible LoRAs are greyed out; unknown stays selectable)"],
+ ["のため現在のモードでは使えないにゃん"," — not usable in the current mode"],
+ ["Ref2VA用","for Ref2VA"],["FL2VA用","for FL2VA"],["画像用","for images"],["他モデル用","for another model"],["不明","unknown"],["有効","Enabled"],
  ["保存されるにゃん","Saved in this browser"],["IN／OUT＋参照＋プロンプトで動画生成にゃん","IN/OUT + references + prompt = video"],["生成できるにゃん","Ready to generate"],["完成品もここへ保存にゃん","Finished files also saved here"],
  ["空欄＝ジョブ内のみ","Empty = job folder only"],["保存先を選択","Choose save folder"],["選択","Select"],
  ["通常","Normal"],["🧑 人物強化","🧑 Identity lock"],["🎬 V2V動きトレース","🎬 V2V motion trace"],
@@ -6032,6 +6168,94 @@ async function pollMyJobs(){
  updateMonitor();
 }
 pollMyJobs();setInterval(pollMyJobs,2000);
+/* ===== v62: 詳細設定（汎用マルチLoRAプリセット） ===== */
+let loraFiles=[],loraPresets={},loraRows=[];
+function loraTargetKind(){return ($("mode").value==="identity"||$("mode").value==="v2v")?"ref2va":"fl2va"}
+function loraCompatOf(name){const f=loraFiles.find(x=>x.name===name);return f||{compat:"unknown",reason:"不明"}}
+function loraIncompat(name){const c=loraCompatOf(name).compat;
+ return c!=="unknown"&&c!==loraTargetKind()}
+function loraPayload(){
+ if(!$("advancedMode").checked)return[];
+ return loraRows.filter(r=>r.file&&!loraIncompat(r.file))
+  .map(r=>({file:r.file,strength:Number(r.strength),enabled:!!r.enabled}));}
+function loraRender(){
+ const kind=loraTargetKind();
+ $("loraTarget").textContent=toneText("現在の対象: ")+(kind==="ref2va"?"Ref2VA":"FL2VA")
+  +toneText("（合わないLoRAはグレーアウト、不明は選択可）");
+ const sel=$("loraPreset");const cur=sel.value;
+ sel.innerHTML='<option value="">'+esc(toneText("プリセットを選択"))+"</option>"
+  +Object.keys(loraPresets).sort().map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join("");
+ sel.value=cur;
+ $("loraRows").innerHTML=loraRows.map((r,i)=>{
+  const inc=r.file&&loraIncompat(r.file);
+  const opts=loraFiles.map(f=>{
+   const bad=f.compat!=="unknown"&&f.compat!==kind;
+   const tag=f.compat==="unknown"?toneText("（不明）"):bad?"（"+toneText(f.reason)+"）":"";
+   return `<option value="${esc(f.name)}"${f.name===r.file?" selected":""}${bad?" disabled":""}>${esc(f.name)}${esc(tag)}</option>`}).join("");
+  return `<div class="lorarow${inc?" incompat":""}">
+   <select data-lora-file="${i}"><option value="">${esc(toneText("ファイルを選択"))}</option>${opts}</select>
+   <input type="range" min="-2" max="2" step="0.05" value="${r.strength}" data-lora-strength="${i}">
+   <span class="loraval">${Number(r.strength).toFixed(2)}</span>
+   <label style="font-weight:400;margin:0"><input type="checkbox" data-lora-enabled="${i}"${r.enabled?" checked":""}> ${esc(toneText("有効"))}</label>
+   <button type="button" class="lorabtn" data-lora-up="${i}" title="上へ">↑</button>
+   <button type="button" class="lorabtn" data-lora-down="${i}" title="下へ">↓</button>
+   <button type="button" class="lorabtn" data-lora-del="${i}" title="削除">✕</button>
+   ${inc?`<span class="lorareason">${esc(toneText(loraCompatOf(r.file).reason))}${esc(toneText("のため現在のモードでは使えないにゃん"))}</span>`:""}
+  </div>`}).join("");
+ document.querySelectorAll("[data-lora-file]").forEach(el=>el.onchange=e=>{
+  loraRows[+e.target.dataset.loraFile].file=e.target.value;loraRender()});
+ document.querySelectorAll("[data-lora-strength]").forEach(el=>el.oninput=e=>{
+  const i=+e.target.dataset.loraStrength;loraRows[i].strength=Number(e.target.value);
+  e.target.parentElement.querySelector(".loraval").textContent=Number(e.target.value).toFixed(2)});
+ document.querySelectorAll("[data-lora-enabled]").forEach(el=>el.onchange=e=>{
+  loraRows[+e.target.dataset.loraEnabled].enabled=e.target.checked});
+ document.querySelectorAll("[data-lora-up]").forEach(el=>el.onclick=()=>{
+  const i=+el.dataset.loraUp;if(i>0){[loraRows[i-1],loraRows[i]]=[loraRows[i],loraRows[i-1]];loraRender()}});
+ document.querySelectorAll("[data-lora-down]").forEach(el=>el.onclick=()=>{
+  const i=+el.dataset.loraDown;if(i<loraRows.length-1){[loraRows[i+1],loraRows[i]]=[loraRows[i],loraRows[i+1]];loraRender()}});
+ document.querySelectorAll("[data-lora-del]").forEach(el=>el.onclick=()=>{
+  loraRows.splice(+el.dataset.loraDel,1);loraRender()});
+}
+async function loraFetch(){
+ if(!$("key").value){$("loraStatus").textContent=toneText("実行キーを入れるとLoRA一覧が出るにゃん");return}
+ try{
+  const r=await fetch("/api/lora-presets?key="+encodeURIComponent($("key").value));
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  loraFiles=j.files||[];loraPresets=j.presets||{};
+  $("loraStatus").textContent=toneText("LoRAファイル ")+loraFiles.length+toneText("件");
+ }catch(e){$("loraStatus").textContent=toneText("LoRA一覧エラー: ")+e.message}
+ loraRender();
+}
+$("advancedMode").addEventListener("change",e=>{
+ $("loraBox").style.display=e.target.checked?"block":"none";
+ localStorage.setItem("telaAdvanced",e.target.checked?"1":"0");
+ if(e.target.checked)loraFetch();});
+if(localStorage.getItem("telaAdvanced")==="1"){$("advancedMode").checked=true;
+ $("loraBox").style.display="block";}
+$("mode").addEventListener("change",()=>{if($("advancedMode").checked)loraRender()});
+$("loraAdd").onclick=()=>{if(loraRows.length>=8)return alert(toneText("LoRAは最大8本だにゃん"));
+ loraRows.push({file:"",strength:1.0,enabled:true});loraRender()};
+$("loraRefresh").onclick=loraFetch;
+$("loraPresetLoad").onclick=()=>{
+ const name=$("loraPreset").value;if(!name)return;
+ loraRows=(loraPresets[name]||[]).map(r=>({...r}));
+ $("loraPresetName").value=name;loraRender();};
+async function loraPresetPost(action){
+ if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
+ const name=($("loraPresetName").value||$("loraPreset").value||"").trim();
+ if(!name)return alert(toneText("プリセット名を入れてにゃん"));
+ const r=await fetch("/api/lora-presets",{method:"POST",
+  headers:{"Content-Type":"application/json"},
+  body:JSON.stringify({key:$("key").value,action,name,
+   loras:loraRows.filter(x=>x.file)})});
+ const j=await r.json().catch(()=>({}));
+ if(!r.ok)return alert(toneText("プリセットエラー: ")+(j.error||r.status));
+ loraPresets=j.presets||{};loraRender();
+ $("loraStatus").textContent=toneText(action==="delete"?"プリセットを削除したにゃん":"プリセットを保存したにゃん");}
+$("loraPresetSave").onclick=()=>loraPresetPost("save");
+$("loraPresetDelete").onclick=()=>loraPresetPost("delete");
+if($("advancedMode").checked&&$("key").value)loraFetch();
+
 $("go").onclick=async()=>{
  if($("mode").value!=="v2v"&&!$("prompt").value.trim())return alert(toneText("プロンプトを入れてにゃん"));
 if($("mode").value==="v2v"&&!$("guide").files[0])return alert(toneText("1番目に動き元の動画を選んでにゃん"));
@@ -6066,6 +6290,9 @@ fd.append("voice_audio",$("voiceAudio").checked?"1":"0");
 fd.append("sfx_audio",$("sfxAudio").checked?"1":"0");
 fd.append("camera",JSON.stringify(cameraSelection()));
 fd.append("camera_enabled",cinemaMode?"1":"0");
+fd.append("advanced_enabled",$("advancedMode").checked?"1":"0");
+fd.append("loras",JSON.stringify(loraPayload()));
+fd.append("lora_preset",$("advancedMode").checked?($("loraPreset").value||""):"");
 fd.append("mode",$("mode").value);
 fd.append("identity_chain","0");
  fd.append("save_dir",$("saveDir").value.trim());
@@ -6457,6 +6684,12 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
         if u.path == "/api/status":
             self.send_json(busy_status()); return
+        if u.path == "/api/lora-presets":
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            self.send_json({"files": list_lora_files(),
+                            "presets": load_lora_presets()}); return
         if u.path == "/api/model-files":
             self.send_json(model_files_status()); return
         if u.path == "/api/models":
@@ -6719,6 +6952,25 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "started": started,
                             **model_files_status()}); return
         path = urlparse(self.path).path
+        if path == "/api/lora-presets":
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self.send_json({"error": "JSONが壊れてるにゃん"}, 400); return
+            if not hmac.compare_digest(str(body.get("key", "")), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            name = str(body.get("name") or "").strip()[:80]
+            if not name:
+                self.send_json({"error": "プリセット名が要るにゃん"}, 400); return
+            with _lora_lock:
+                presets = load_lora_presets()
+                if body.get("action") == "delete":
+                    presets.pop(name, None)
+                else:
+                    presets[name] = clean_lora_entries(body.get("loras"))
+                save_lora_presets(presets)
+            self.send_json({"ok": True, "presets": presets}); return
         if path == "/api/list-dirs":
             length = int(self.headers.get("Content-Length", 0))
             try:
@@ -7006,7 +7258,8 @@ class H(BaseHTTPRequestHandler):
                     "refs", "mode", "guide_video", "char_descs", "keep_audio",
                     "voice_audio", "sfx_audio", "camera",
                     "save_dir", "project_id", "user_prompt", "idea",
-                    "storyboard", "dialogue", "ollama_model", "gpu_device")}
+                    "storyboard", "dialogue", "ollama_model", "gpu_device",
+                    "loras", "lora_preset")}
             job.update({"id": jid, "status": "queued", "stage": "開始待ち",
                         "percent": 2, "error": None, "elapsed": None,
                         "size_bytes": None, "log": [], "prompt": prompt,
@@ -7151,6 +7404,11 @@ class H(BaseHTTPRequestHandler):
             if mode == "v2v":
                 keep_audio = False  # 新規セリフ生成と元音声保持は両立しない
         camera = parse_camera(form.getfirst("camera", "")) if form.getfirst("camera_enabled", "1") != "0" else {}
+        # v62: 詳細設定OFF時はLoRA指定を無視し通常生成と完全同一にする
+        job_loras = (clean_lora_entries(form.getfirst("loras", ""))
+                     if form.getfirst("advanced_enabled", "0") == "1" else [])
+        job_lora_preset = (form.getfirst("lora_preset", "")[:80]
+                           if job_loras else "")
         images, first_name, last_name, ref_names = [], None, None, []
         def add(f, stem):
             data = f["data"]
@@ -7205,6 +7463,7 @@ class H(BaseHTTPRequestHandler):
                "storyboard": storyboard, "dialogue": dialogue,
                "ollama_model": form.getfirst("ollama_model", ""),
                "identity_chain": form.getfirst("identity_chain", "0") == "1",
+               "loras": job_loras, "lora_preset": job_lora_preset,
                "gpu_device": clean_gpu_device(form.getfirst("gpu_device", ""))}
         if mode == "identity":
             job["prompt"] = prompt + IDENTITY_LOCK
