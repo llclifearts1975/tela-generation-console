@@ -830,3 +830,51 @@ ComfyUI does not need to be installed — you only need the model files
   segment in the official format, unaltered by Ollama conversion.
   Cuts with no dialogue stay silent, voice audio turns on
   automatically, and segment dialogue is kept in the project report.
+
+## v62 マルチLoRA詳細設定 (2026-12-22)
+
+- 設定（歯車）の「詳細設定（マルチLoRA）」をONにすると、生成画面
+  下部にマルチLoRAパネルが表示されます。OFFの時は従来通りの生成です。
+- LoRAを最大8本まで同時に適用でき、強度は-2.0〜2.0（マイナス指定可）、
+  有効／無効の切り替えと並べ替えができます。Turbo LoRAは別枠で
+  常時適用されます。
+- 組み合わせはプリセットとして保存・呼び出し・削除できます
+  （サーバー側に保存され、再起動後も残ります）。
+- 現在のモード（通常=FL2VA／人物強化・V2V=Ref2VA）と互換性のない
+  LoRAはグレーアウトされ、理由が表示されます。判定できないものは
+  「不明」表示で選択可能です。
+
+### English
+
+- Turning on "Advanced settings (multi-LoRA)" in the gear settings shows
+  a multi-LoRA panel at the bottom of the generation screen. With it OFF,
+  generation behaves exactly as before.
+- Up to 8 LoRAs can be applied at once, with strength from -2.0 to 2.0
+  (negative values allowed), per-LoRA enable toggles and reordering.
+  The Turbo LoRA is applied separately as before.
+- Combinations can be saved, loaded and deleted as presets (stored
+  server-side, kept across restarts).
+- LoRAs incompatible with the current mode (normal = FL2VA, identity /
+  V2V = Ref2VA) are greyed out with the reason shown. Ones that cannot
+  be classified are marked "unknown" and remain selectable.
+
+## v63 ffmpeg自動探索＋ポート競合フォールバック (2026-12-22)
+
+- ffmpeg／ffprobeを自動探索するようになりました。環境変数
+  `TELA_FFMPEG`／`TELA_FFPROBE` → 従来の既定パス → 同梱候補 →
+  PATH → ComfyUI同梱imageio-ffmpeg → 一般的な配置場所の順で探し、
+  見つからない場合はPATHへの追加か環境変数での指定を案内します。
+- ポート8766が他のアプリで使用中の場合、空きポートへ自動で
+  フォールバックして起動し、実際のURLを表示します。環境変数
+  `TELA_UI_PORT` で希望ポートを指定することもできます。
+
+### English
+
+- ffmpeg / ffprobe are now auto-detected, searched in this order:
+  `TELA_FFMPEG` / `TELA_FFPROBE` environment variables, the previous
+  default path, bundled candidates, PATH, ComfyUI's bundled
+  imageio-ffmpeg, then common install locations. If none is found, a
+  message explains how to add it to PATH or set the environment variable.
+- If port 8766 is already in use by another app, the server now falls
+  back to a free port automatically and prints the actual URL. A
+  preferred port can be set with the `TELA_UI_PORT` environment variable.

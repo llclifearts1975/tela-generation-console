@@ -113,8 +113,68 @@ def save_lora_presets(presets):
     tmp.replace(LORA_PRESETS_FILE)
 TELA_EXE = os.environ.get("TELA_EXE", r"D:\tela\bin\tela.exe")
 MODELS = os.environ.get("TELA_MODELS", r"D:\ComfyUI_windows_portable\ComfyUI\models")
-FFMPEG = os.environ.get("TELA_FFMPEG", r"D:\H3-Creator-Studio\bin\ffmpeg.exe")
-FFPROBE = os.environ.get("TELA_FFPROBE", r"D:\H3-Creator-Studio\bin\ffprobe.exe")
+
+# v63: ffmpeg/ffprobe 自動探索。
+# 優先順位: 環境変数 TELA_FFMPEG/TELA_FFPROBE → 従来の既定パス
+# (D:\H3-Creator-Studio\bin) → PATH → 同梱候補 (telaフォルダ配下・
+# スクリプト隣) → ComfyUI同梱 imageio-ffmpeg → 一般的な配置場所。
+# 既定パスが無い環境 (配布先) でも初回エラーにならないようにする。
+def _find_ff_tool(name):
+    env = os.environ.get("TELA_" + name.upper())
+    if env and Path(env).exists():
+        return env
+    exe = name + (".exe" if os.name == "nt" else "")
+    tela_dir = Path(TELA_EXE).resolve().parent.parent  # D:\tela
+    candidates = [
+        Path(r"D:\H3-Creator-Studio\bin") / exe,
+        tela_dir / "bin" / exe,
+        tela_dir / "tools" / "ffmpeg" / "bin" / exe,
+        tela_dir / "ffmpeg" / "bin" / exe,
+        BASE / exe,
+        BASE / "ffmpeg" / "bin" / exe,
+        Path(r"C:\ffmpeg\bin") / exe,
+        Path(r"C:\Program Files\ffmpeg\bin") / exe,
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Microsoft" / "WinGet" / "Links" / exe,
+        Path(os.environ.get("USERPROFILE", "")) / "scoop" / "shims" / exe,
+        Path(r"C:\ProgramData\chocolatey\bin") / exe,
+    ]
+    for c in candidates:
+        try:
+            if c.exists():
+                return str(c)
+        except Exception:
+            pass
+    found = shutil.which(name)
+    if found:
+        return found
+    # ComfyUI portable 同梱の imageio-ffmpeg (ffmpegのみ、ffprobeは無い)
+    if name == "ffmpeg":
+        for root in (Path(r"D:\ComfyUI_windows_portable"),
+                     Path(MODELS).resolve().parent.parent.parent
+                     if MODELS else Path(".")):
+            try:
+                hits = sorted(root.glob(
+                    "python_embeded/Lib/site-packages/imageio_ffmpeg/"
+                    "binaries/ffmpeg*.exe"))
+                if hits:
+                    return str(hits[0])
+            except Exception:
+                pass
+    return env or str(Path(r"D:\H3-Creator-Studio\bin") / exe)
+
+FFMPEG = _find_ff_tool("ffmpeg")
+FFPROBE = _find_ff_tool("ffprobe")
+FFMPEG_OK = Path(FFMPEG).exists()
+FFPROBE_OK = Path(FFPROBE).exists()
+if not FFMPEG_OK:
+    print("[Tela] ffmpeg が見つかりません。動画の結合・延長・QCに必要です。"
+          "ffmpeg をインストールして PATH に入れるか、環境変数 "
+          "TELA_FFMPEG に ffmpeg.exe のフルパスを設定してください "
+          "(例: set TELA_FFMPEG=C:\\ffmpeg\\bin\\ffmpeg.exe)。", flush=True)
+if not FFPROBE_OK:
+    print("[Tela] ffprobe が見つかりません (ffmpegと同じフォルダに置くか "
+          "環境変数 TELA_FFPROBE で指定してください)。尺・解像度の取得が"
+          "一部省略されます。", flush=True)
 BIND = os.environ.get("TELA_UI_BIND", "100.116.77.82")
 PORT = int(os.environ.get("TELA_UI_PORT", "8766"))
 MOCK = os.environ.get("TELA_UI_MOCK") == "1"
@@ -1989,7 +2049,7 @@ def _probe(path):
     """ffprobeで幅・高さ・fps・尺。失敗時は空dict。"""
     try:
         out = subprocess.run(
-            [FFPROBE, "-v", "quiet", "-print_format", "json",
+            [_ffprobe_exe(), "-v", "quiet", "-print_format", "json",
              "-show_streams", "-show_format", str(path)],
             capture_output=True, text=True, encoding="utf-8",
             errors="replace", timeout=30).stdout
@@ -2330,7 +2390,7 @@ def run_job(job):
                    "--vram-budget", vram_budget, "--preview", "off", "--offline",
                    "--prompt", "@" + str(prompt_file), "-o", str(out)]
             job["log"].append("mode=" + mode)
-            env = dict(os.environ, TELA_MODELS=MODELS, TELA_FFMPEG=FFMPEG, TELA_FFPROBE=FFPROBE, TELA_OVERWRITE="1")
+            env = dict(os.environ, TELA_MODELS=MODELS, TELA_FFMPEG=_ffmpeg_exe(), TELA_FFPROBE=_ffprobe_exe(), TELA_OVERWRITE="1")
             gpu_dev = clean_gpu_device(job.get("gpu_device"))
             if gpu_dev is not None:
                 # tela renderに--deviceは無い（doctor/quantizeのみ）ため、
@@ -2423,7 +2483,7 @@ _qc_cache = {}
 _qc_lock = threading.Lock()
 
 def _qc_probe(path):
-    exe = FFPROBE if Path(FFPROBE).exists() else (shutil.which("ffprobe") or FFPROBE)
+    exe = _ffprobe_exe()
     try:
         r = subprocess.run([exe, "-v", "quiet", "-print_format", "json",
                             "-show_format", "-show_streams", str(path)],
@@ -2449,7 +2509,7 @@ def _qc_probe(path):
 
 def _qc_frames(path, fps=2, w=160):
     """160px幅 rgb24 フレーム列を返す (メモリ軽量: 15秒で30枚×約43KB)。"""
-    exe = FFMPEG if Path(FFMPEG).exists() else (shutil.which("ffmpeg") or FFMPEG)
+    exe = _ffmpeg_exe()
     # 高さは偶数へ丸めて取得後に実寸を逆算する
     vf = f"fps={fps},scale={w}:-2"
     try:
@@ -2648,7 +2708,7 @@ def run_qc(job_id):
     return data
 
 def qc_frame_jpeg(path, t, width=480):
-    exe = FFMPEG if Path(FFMPEG).exists() else (shutil.which("ffmpeg") or FFMPEG)
+    exe = _ffmpeg_exe()
     try:
         r = subprocess.run([exe, "-v", "quiet", "-ss", str(max(0.0, t)),
                             "-i", str(path), "-frames:v", "1",
@@ -2788,7 +2848,27 @@ chains = {}  # chain_id -> {id, segments:[job_id...], created, stale_from}
 _chain_lock = threading.Lock()
 
 def _ffmpeg_exe():
-    return FFMPEG if Path(FFMPEG).exists() else (shutil.which("ffmpeg") or FFMPEG)
+    global FFMPEG, FFMPEG_OK
+    if Path(FFMPEG).exists():
+        return FFMPEG
+    found = _find_ff_tool("ffmpeg")  # 起動後に置かれた場合も拾う
+    if Path(found).exists():
+        FFMPEG, FFMPEG_OK = found, True
+        return FFMPEG
+    raise RuntimeError(
+        "ffmpeg が見つかりません。ffmpeg をインストールして PATH に入れるか、"
+        "環境変数 TELA_FFMPEG に ffmpeg.exe のフルパスを設定して"
+        "サーバーを再起動してください。")
+
+def _ffprobe_exe():
+    global FFPROBE, FFPROBE_OK
+    if Path(FFPROBE).exists():
+        return FFPROBE
+    found = _find_ff_tool("ffprobe")
+    if Path(found).exists():
+        FFPROBE, FFPROBE_OK = found, True
+        return FFPROBE
+    return FFPROBE  # 呼び出し側は失敗時に空dict等へフォールバックする
 
 def _small_frame_at(path, t, w=160):
     """指定時刻の160px rgb24フレーム1枚。(bytes,w,h) 失敗時 (None,w,0)。"""
@@ -4631,7 +4711,7 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   <div class="note">目安：<b>1024×576・5.2秒で約130秒</b>。キュー最大20件にゃん。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v62 MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v63 FFMPEG AUTODISCOVER + PORT FALLBACK + MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -7498,7 +7578,33 @@ class H(BaseHTTPRequestHandler):
         self.send_json({"id": jid, "status": "queued",
                         "position": position, "ahead": ahead})
 
+def _start_server():
+    """8766が使用中なら空きポートへ自動フォールバックし、実際のURLを表示。
+    環境変数 TELA_UI_PORT で希望ポートを変更可能。"""
+    binds = [BIND] if BIND in ("127.0.0.1", "0.0.0.0") else [BIND, "127.0.0.1"]
+    last_err = None
+    for bind in binds:
+        for port in range(PORT, PORT + 21):
+            try:
+                srv = ThreadingHTTPServer((bind, port), H)
+            except OSError as e:
+                last_err = e
+                continue
+            if port != PORT:
+                print(f"[Tela] ポート {PORT} は使用中のため {port} で起動します。"
+                      f"(固定したい場合は環境変数 TELA_UI_PORT で指定)",
+                      flush=True)
+            if bind != BIND:
+                print(f"[Tela] {BIND} にバインドできないため {bind} で起動します。",
+                      flush=True)
+            print(f"Tela Generation Console http://{bind}:{port}/ "
+                  f"mock={MOCK} queued={len(queue_ids)} "
+                  f"ffmpeg={FFMPEG if FFMPEG_OK else '未検出'}", flush=True)
+            return srv
+    raise SystemExit(f"[Tela] ポート {PORT}〜{PORT + 20} がすべて使用中です。"
+                     f"環境変数 TELA_UI_PORT で空きポートを指定してください。"
+                     f" ({last_err})")
+
 if __name__ == "__main__":
-    print(f"Tela Generation Console http://{BIND}:{PORT}/ mock={MOCK} queued={len(queue_ids)}", flush=True)
     threading.Thread(target=dispatcher, daemon=True).start()
-    ThreadingHTTPServer((BIND, PORT), H).serve_forever()
+    _start_server().serve_forever()
