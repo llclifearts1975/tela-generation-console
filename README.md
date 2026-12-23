@@ -351,7 +351,31 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 
 ### インストール
 
-1. tela公式の手順で tela 本体を導入する
+1. tela 本体を導入する。公式案内は PowerShell で
+   `irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex`
+   とする形式ですが、ネット上のスクリプトをそのまま実行する形のため、
+   Microsoft Defender に `Trojan:Win32/Commando.C!ml` と判定される
+   場合があります。本READMEでは、スクリプトを一度保存して中身を
+   確認してから実行する手順を推奨します。
+
+   ```powershell
+   # 1) インストーラをファイルとして保存する（この時点では実行しない）
+   Invoke-WebRequest -Uri https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 -OutFile .\install.ps1
+
+   # 2) 中身を確認する（取得元URL・配置先・実行内容が公式どおりか）
+   notepad .\install.ps1
+   Get-FileHash .\install.ps1 -Algorithm SHA256
+
+   # 3) 確認できたら実行する
+   Unblock-File .\install.ps1
+   .\install.ps1
+   ```
+
+   実行ポリシーで止まる場合は、中身を確認済みであることを前提に
+   `powershell -ExecutionPolicy Bypass -File .\install.ps1` としてください。
+   いずれの場合も、取得元が公式リポジトリ
+   [sfumato-ai/tela](https://github.com/sfumato-ai/tela) であることを
+   確認してから実行してください。
 2. モデル重みとLoRAをモデルフォルダに置く（不足分は起動後UIから自動ダウンロード可）
 3. このリポジトリをダウンロードし、`config.example.bat` を参考に
    環境変数で各パスを指定する（未指定時の既定は下表）
@@ -369,6 +393,29 @@ Ollamaは無くても英語プロンプト直書きで生成できます。入�
 | `TELA_UI_PORT` | `8766` | ポート |
 | `TELA_COMFY_PORTS` | `8188,8189` | 生成中判定するComfyUIポート（空文字で無効化） |
 | `OLLAMA_URL` / `OLLAMA_EXE` / `OLLAMA_MODEL` | `http://127.0.0.1:11434` / PATH探索 / `jaahas/qwen3.5-uncensored:9b` | 日本語変換 |
+
+### セキュリティ（ダウンロードと実行について）
+
+- **コンソール側は実行ファイルをダウンロードしません。**
+  exe／dll／ps1／py 等のコードをネットから取得して実行する経路は
+  ありません。ランチャー（`launch_tela_generation_console.bat`）が
+  実行するのは同梱の `launch_tela.ps1` のみで、ネットからコードを
+  取得しません。
+- **ネットから取得するのはモデル重みのみです。** 必要モデル7点
+  （`.safetensors`、合計約66GB）を、コードに固定された公式配布元
+  （Comfy-Org/MiniMax-H3、lightx2v/Minimax-h3-Turbo）から取得します。
+  `.safetensors` はデータ形式で、任意コード実行を含みません。
+- **取得はボタン押下時のみです。** UIシステム欄のダウンロード
+  ボタンを押した時だけ開始し（実行キー必須）、自動では開始しません。
+  取得中は `.part` ファイルに保存し、サイズ＋SHA256検証に合格した
+  ものだけを正式なファイル名で配置します。検証に失敗したファイルは
+  削除されます。
+- モデル重みを手動でモデルフォルダに配置すれば、ダウンロード機能を
+  使わずに利用できます。
+- tela本体のインストーラについては、上記インストール手順のとおり
+  スクリプトを保存して中身を確認してから実行してください。
+  `irm ... | iex` 形式は、公式インストーラであっても
+  アンチウイルスに判定されやすい形です。
 
 ### 注意事項
 
@@ -731,13 +778,58 @@ ComfyUI does not need to be installed — you only need the model files
 
 ### Install
 
-1. Install tela following its official instructions.
+1. Install tela itself. The official instructions use the PowerShell
+   one-liner
+   `irm https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 | iex`,
+   which runs a script straight from the network; Microsoft Defender
+   may flag that form as `Trojan:Win32/Commando.C!ml`. This README
+   recommends saving the script, inspecting it, and only then running it:
+
+   ```powershell
+   # 1) Save the installer as a file (do not run it yet)
+   Invoke-WebRequest -Uri https://raw.githubusercontent.com/sfumato-ai/tela/main/install.ps1 -OutFile .\install.ps1
+
+   # 2) Inspect it (download URLs, install location, what it runs)
+   notepad .\install.ps1
+   Get-FileHash .\install.ps1 -Algorithm SHA256
+
+   # 3) Run it once you are satisfied
+   Unblock-File .\install.ps1
+   .\install.ps1
+   ```
+
+   If the execution policy blocks it, and only after inspecting the
+   script, use `powershell -ExecutionPolicy Bypass -File .\install.ps1`.
+   Either way, confirm the source is the official
+   [sfumato-ai/tela](https://github.com/sfumato-ai/tela) repository
+   before running anything.
 2. Put the weights and LoRAs in your models folder (or auto-download the missing ones from the UI after launch).
 3. Download this repository and set paths via environment variables
    (see `config.example.bat` and the table above).
 4. Double-click `launch_tela_generation_console.bat`
    (starts the server if needed and opens http://127.0.0.1:8766/).
 5. Enter the access key auto-generated on first run (`key.txt`) in the UI.
+
+### Security (downloads and execution)
+
+- **The console never downloads executable code.** There is no path
+  that fetches and runs exe / dll / ps1 / py files from the network.
+  The launcher (`launch_tela_generation_console.bat`) only runs the
+  bundled `launch_tela.ps1`; it does not fetch code from the network.
+- **The only network downloads are model weights:** the 7 required
+  model files (`.safetensors`, ~66 GB total) from the fixed official
+  sources (Comfy-Org/MiniMax-H3, lightx2v/Minimax-h3-Turbo).
+  `.safetensors` is a data format and cannot carry arbitrary code.
+- **Downloads start only when you press the button** in the System
+  panel (access key required); nothing downloads automatically.
+  Files are saved as `.part` first and only moved into place after
+  size + SHA256 verification passes; files that fail verification
+  are deleted.
+- You can also place the weights in the models folder manually and
+  never use the download feature.
+- For the tela installer itself, follow the save → inspect → run
+  procedure above. The `irm ... | iex` form is prone to antivirus
+  detection even when the installer is the official one.
 
 ### Notes
 
@@ -892,3 +984,23 @@ ComfyUI does not need to be installed — you only need the model files
 - The launcher (`launch_tela_generation_console.bat` -> `launch_tela.ps1`) receives the actual URL and verifies via `/health` that the responder is Tela itself before opening the browser. If another app occupies 8766, that app is never opened; Tela's fallback port is opened instead.
 - Verified on Windows in three patterns: normal start / Tela already running / another app occupying 8766.
 - Also disabled `allow_reuse_address` so an in-use port is reliably detected on Windows.
+
+## README security guidance update (2026-12-24)
+
+- tela本体インストーラの案内を、`irm ... | iex` の直接実行ではなく
+  スクリプトを保存して中身を確認してから実行する手順に改めました
+  （Microsoft Defender の `Trojan:Win32/Commando.C!ml` 判定への対応）。
+  あわせて、コンソール側は実行ファイルをダウンロードせず、
+  モデル重みのみをボタン押下時にSHA256検証付きで取得する旨の
+  セキュリティ節を日英で追加しました。コードの変更はありません。
+
+### English
+
+- The tela installer guidance now recommends saving the script,
+  inspecting it, and only then running it, instead of piping
+  `irm ... | iex` straight into PowerShell (in response to Microsoft
+  Defender flagging that form as `Trojan:Win32/Commando.C!ml`).
+  A Security section (Japanese / English) was added stating that the
+  console downloads no executable code and fetches only model
+  weights, on button press, with SHA256 verification.
+  No code changes.
