@@ -175,15 +175,15 @@ if not FFPROBE_OK:
     print("[Tela] ffprobe が見つかりません (ffmpegと同じフォルダに置くか "
           "環境変数 TELA_FFPROBE で指定してください)。尺・解像度の取得が"
           "一部省略されます。", flush=True)
-BIND = os.environ.get("TELA_UI_BIND", "100.116.77.82")
+BIND = os.environ.get("TELA_UI_BIND", "127.0.0.1")
 PORT = int(os.environ.get("TELA_UI_PORT", "8766"))
 APP_ID = "tela-generation-console"  # ランチャーが別アプリと区別するための識別子
 ACTUAL_BIND = None  # 実際にバインドしたアドレス（起動時に確定）
 ACTUAL_PORT = None  # 実際にバインドしたポート（起動時に確定）
 MOCK = os.environ.get("TELA_UI_MOCK") == "1"
 OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://127.0.0.1:11434").rstrip("/")
-OLLAMA_EXE = os.environ.get("OLLAMA_EXE",
-    r"C:\Users\llcli\AppData\Local\Programs\Ollama\ollama.exe")
+OLLAMA_EXE = os.environ.get("OLLAMA_EXE", str(
+    Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe"))
 OLLAMA_DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "jaahas/qwen3.5-uncensored:9b")
 # アップスケール: Real-CUGAN (nihui版 ncnn-vulkan, MIT) アニメ向け
 REALCUGAN = os.environ.get("TELA_REALCUGAN",
@@ -426,7 +426,7 @@ def _save_meta(job):
                  "qc_feedback", "extend_from", "chain_id", "chain_index",
                  "seam_qc", "concat_segments", "extend_info", "identity_chain",
                  "loras", "lora_preset",
-                 "external_source")}
+                 "external_source", "elapsed", "started")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
                                      encoding="utf-8")
     except Exception:
@@ -1138,6 +1138,50 @@ def copy_to_save_dir(job, out_path):
         job["log"].append(f"保存先コピー失敗（ジョブ自体は完了）: {e}")
 
 
+
+# v65: 所要時間表示 + 推定進捗の実測寄せ。
+# 実測目安 (1024x576, 4070 Ti級): 5秒約140秒 / 8秒約210秒 / 10秒約290秒 / 15秒約740秒。
+# 旧式 60+frames*0.65 は8秒で185秒と短く、95%上限に張り付く時間が長かった。
+_EST_ANCHORS = [(24, 75.0), (120, 140.0), (192, 210.0), (240, 290.0), (360, 740.0), (720, 2400.0)]
+def estimate_seconds(job):
+    """フレーム数と解像度から推定所要秒。あくまで目安（条件で変動）。"""
+    frames = max(1, int(job.get("frames") or 124))
+    a = _EST_ANCHORS
+    if frames <= a[0][0]:
+        est = a[0][1] * frames / a[0][0]
+    elif frames >= a[-1][0]:
+        est = a[-1][1] * frames / a[-1][0]
+    else:
+        est = a[-1][1]
+        for (f0, t0), (f1, t1) in zip(a, a[1:]):
+            if f0 <= frames <= f1:
+                est = t0 + (t1 - t0) * (frames - f0) / (f1 - f0)
+                break
+    m = re.match(r"^(\d+)x(\d+)$", str(job.get("size") or ""))
+    if m:
+        px = int(m.group(1)) * int(m.group(2))
+        base = 1024 * 576
+        if px > 0:
+            est *= max(0.5, min(3.0, px / base)) ** 0.7
+    return round(est)
+
+def progress_view(job, now=None):
+    """(percent, elapsed, estimate, overtime)。推定内は90%まで線形、
+    超過後は97%へ漸近させ「仕上げ中」と正直に出す（95%固定で止めない）。"""
+    now = now or time.time()
+    started = job.get("started")
+    if not started:
+        return (job.get("percent") or 0), None, estimate_seconds(job), False
+    el = max(0.0, now - started)
+    est = estimate_seconds(job)
+    real = job.get("percent") or 0  # telaログ由来（最大89/90）
+    if el <= est:
+        pct = max(real, el / est * 90)
+        return round(min(90, pct)), round(el, 1), est, False
+    over = el - est
+    pct = 90 + 7 * (1 - math.exp(-over / max(30.0, est * 0.5)))
+    return round(max(real, pct)), round(el, 1), est, True
+
 def busy_status():
     """生成中マーク用: このUIのジョブ／ComfyUI／UI外tela／変換中をまとめる。2秒キャッシュ。"""
     now = time.time()
@@ -1146,13 +1190,10 @@ def busy_status():
     job = jobs.get(running["id"]) if running["id"] else None
     job_info = None
     if job:
-        el = round(now - job["started"], 1) if job.get("started") else None
-        pct = job.get("percent") or 0
-        if job.get("started"):
-            est = 60 + job.get("frames", 124) * 0.65
-            pct = max(pct, min(95, (now - job["started"]) / est * 100))
+        pct, el, est, overtime = progress_view(job, now)
         job_info = {"id": job["id"], "stage": job.get("stage"),
-                    "percent": round(pct), "elapsed": el,
+                    "percent": pct, "elapsed": el,
+                    "estimate": est, "overtime": overtime,
                     "seconds": job.get("seconds"), "size": job.get("size"),
                     "mode": job.get("mode", "normal"),
                     "prompt": (job.get("prompt") or "")[:80]}
@@ -1225,6 +1266,711 @@ def unload_ollama(job=None):
                     job["log"].append(f"Ollamaモデル解放: {name}")
     except Exception:
         pass
+
+# v66: Anima画像生成モード（任意機能・ComfyUI API経由）。
+# ライセンス: Animaモデル自体は CircleStone Labs Non-Commercial License
+# （非商用）。生成画像は商用利用可。公式 https://huggingface.co/circlestone-labs/Anima
+# 8GB VRAM配慮: 既定は単体モデル（Turbo/Aesthetic、重み約5.6GB）。
+# 中間マージは anima-mid-merged.safetensors（単一ファイル）があればそれを使い、
+# 無い場合のみ ModelMergeSimple で両モデル同時ロード（VRAM約9.3GB実測・警告付き）。
+ANIMA_DIR = BASE / "anima_outputs"; ANIMA_DIR.mkdir(exist_ok=True)
+ANIMA_FILES = {
+    "turbo": ("diffusion_models", "anima-turbo-v1.1.safetensors", 4182230656),
+    "aesthetic": ("diffusion_models", "anima-aesthetic-v1.1.safetensors", 4182230656),
+    "merged": ("diffusion_models", "anima-mid-merged.safetensors", None),
+    "clip": ("text_encoders", "qwen_3_06b_base.safetensors", 1192135096),
+    "vae": ("vae", "qwen_image_vae.safetensors", 253806246),
+}
+ANIMA_PRESETS = {  # model -> (steps, cfg)
+    "turbo": (10, 1.0), "aesthetic": (30, 4.0), "mid": (16, 2.0)}
+_anima_jobs = {}
+_anima_lock = threading.Lock()
+ANIMA_HISTORY = BASE / "anima_history.json"
+
+def _anima_save_history():
+    try:
+        with _anima_lock:
+            items = sorted(_anima_jobs.values(),
+                           key=lambda j: j.get("created") or 0, reverse=True)[:60]
+            data = [{k: j.get(k) for k in
+                     ("id", "status", "params", "error", "elapsed",
+                      "saved_path", "out_path", "created", "stage")}
+                    for j in items if j.get("status") in ("done", "error")]
+        ANIMA_HISTORY.write_text(json.dumps(data, ensure_ascii=False),
+                                 encoding="utf-8")
+    except Exception:
+        pass
+
+def _anima_load_history():
+    try:
+        data = json.loads(ANIMA_HISTORY.read_text(encoding="utf-8"))
+        for j in data:
+            if isinstance(j, dict) and j.get("id"):
+                j.setdefault("log", []); j.setdefault("save_dir", "")
+                _anima_jobs[j["id"]] = j
+    except Exception:
+        pass
+_anima_load_history()
+
+def anima_job_view(job):
+    p = job.get("params") or {}
+    est = max(4.0, (p.get("width", 1216) * p.get("height", 832) / 1e6)
+              * p.get("steps", 10) * 0.95 + 3)
+    elapsed = job.get("elapsed")
+    if job.get("status") == "running" and job.get("started"):
+        elapsed = round(time.time() - job["started"], 1)
+    pct = 100 if job.get("status") == "done" else (
+        min(95, int((elapsed or 0) * 100 / est))
+        if job.get("status") == "running" else 0)
+    return {"id": job.get("id"), "status": job.get("status"),
+            "error": job.get("error"), "elapsed": elapsed,
+            "saved_path": job.get("saved_path"), "params": p,
+            "created": job.get("created"), "stage": job.get("stage"),
+            "percent": pct, "estimate": round(est, 1),
+            "overtime": bool(job.get("status") == "running"
+                             and (elapsed or 0) > est)}
+
+def anima_models_dirs():
+    dirs = []
+    for raw in (os.environ.get("TELA_ANIMA_MODELS"),
+                _anima_runtime.get("models_dir"), MODELS,
+                r"D:\ComfyUI_ph3_portable\ComfyUI\models",
+                r"D:\ComfyUI_windows_portable\ComfyUI\models"):
+        if raw and raw not in dirs:
+            dirs.append(raw)
+    return dirs
+
+def anima_file_path(kind):
+    sub, name, _ = ANIMA_FILES[kind]
+    for d in anima_models_dirs():
+        p = Path(d) / sub / name
+        if p.is_file():
+            return p
+    return None
+
+def anima_comfy_base():
+    url = os.environ.get("TELA_ANIMA_COMFY_URL", "").rstrip("/")
+    if url:
+        return url
+    if _anima_runtime.get("comfy_url"):
+        return _anima_runtime["comfy_url"]
+    port = os.environ.get("TELA_ANIMA_COMFY_PORT", "8189")
+    return f"http://127.0.0.1:{port}"
+
+def anima_status():
+    files = {}
+    for kind, (sub, name, size) in ANIMA_FILES.items():
+        p = anima_file_path(kind)
+        files[kind] = {"name": name, "subdir": sub, "expected_size": size,
+                       "found": bool(p), "path": str(p) if p else None,
+                       "size": p.stat().st_size if p else None}
+    comfy_ok = False
+    try:
+        with urllib.request.urlopen(anima_comfy_base() + "/system_stats",
+                                    timeout=3) as r:
+            comfy_ok = r.status == 200
+    except Exception:
+        pass
+    if MOCK:
+        if anima_setup_status()["finished"] == "done" or \
+                os.environ.get("TELA_MOCK_COMFY_OK") == "1":
+            comfy_ok = True
+        for kind in _anima_mock_done:
+            if kind in files:
+                files[kind].update(found=True, size=files[kind]["expected_size"],
+                                   path="(mock)")
+    ready = comfy_ok and all(files[k]["found"] for k in
+                             ("turbo", "aesthetic", "clip", "vae"))
+    return {"files": files, "comfy_url": anima_comfy_base(),
+            "comfy_ok": comfy_ok, "ready": ready,
+            "models_dirs": anima_models_dirs(),
+            "merged_ready": files["merged"]["found"],
+            "download": anima_download_status(),
+            "setup": anima_setup_status(),
+            "setup_dir": str(SETUP_DIR),
+            "hf_url": "https://huggingface.co/circlestone-labs/Anima"}
+
+# v66追加: Animaモデル一式DL。重みはTelaに同梱・再配布せず、利用者の
+# 明示操作（ライセンス同意チェック＋ボタン）で公式Hugging Faceから直接取得。
+# 既存H3モデルDL基盤と同じ .part→サイズ＋SHA256検証→正式名置換。
+# ただし失敗時は .part を残さない（レジュームなし）。
+ANIMA_DL_FILES = [
+    {"kind": "turbo", "label": "Anima Turbo v1.1",
+     "rel": "diffusion_models/anima-turbo-v1.1.safetensors",
+     "url": _HF + "circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-turbo-v1.1.safetensors",
+     "size": 4182230656,
+     "sha256": "fba11953276b57edf59d1dc4f1857ac05aa079c56f982b4d7c20298d57d3f7eb"},
+    {"kind": "aesthetic", "label": "Anima Aesthetic v1.1",
+     "rel": "diffusion_models/anima-aesthetic-v1.1.safetensors",
+     "url": _HF + "circlestone-labs/Anima/resolve/main/split_files/diffusion_models/anima-aesthetic-v1.1.safetensors",
+     "size": 4182230656,
+     "sha256": "3c1868387a3a1ff504bbb87c33678321965ead381fcf87afbd0264daa600c082"},
+    {"kind": "clip", "label": "テキストエンコーダー Qwen3 0.6B",
+     "rel": "text_encoders/qwen_3_06b_base.safetensors",
+     "url": _HF + "circlestone-labs/Anima/resolve/main/split_files/text_encoders/qwen_3_06b_base.safetensors",
+     "size": 1192135096,
+     "sha256": "cd2a512003e2f9f3cd3c32a9c3573f820bb28c940f73c57b1ddaa983d9223eba"},
+    {"kind": "vae", "label": "VAE Qwen-Image",
+     "rel": "vae/qwen_image_vae.safetensors",
+     "url": _HF + "circlestone-labs/Anima/resolve/main/split_files/vae/qwen_image_vae.safetensors",
+     "size": 253806246,
+     "sha256": "a70580f0213e67967ee9c95f05bb400e8fb08307e017a924bf3441223e023d1f"},
+]
+_anima_dl = {"running": False, "file": None, "done_bytes": 0,
+             "total_bytes": 0, "file_done": 0, "file_total": 0,
+             "skipped": [], "error": None, "finished": None, "speed_bps": 0}
+_anima_dl_lock = threading.Lock()
+_anima_mock_done = set()
+
+def anima_download_status():
+    with _anima_dl_lock:
+        return dict(_anima_dl)
+
+def anima_download_root():
+    """DL配置先。環境変数指定が最優先。無ければ実在する探索先
+    （ph3優先＝8189の実体）→MODELS。"""
+    env = os.environ.get("TELA_ANIMA_MODELS")
+    if env:
+        return Path(env)
+    if _anima_runtime.get("models_dir"):
+        return Path(_anima_runtime["models_dir"])
+    for raw in (r"D:\ComfyUI_ph3_portable\ComfyUI\models", MODELS,
+                r"D:\ComfyUI_windows_portable\ComfyUI\models"):
+        if raw and Path(raw).is_dir():
+            return Path(raw)
+    return Path(MODELS)
+
+def _anima_existing_ok(m):
+    """探索先のどこかにサイズ＋SHA256一致の既存ファイルがあればTrue。"""
+    if MOCK:
+        return m["kind"] in _anima_mock_done
+    p = anima_file_path(m["kind"])
+    return bool(p and p.stat().st_size == m["size"]
+                and _sha256_file(p) == m["sha256"])
+
+def _anima_download_worker():
+    part = None
+    try:
+        todo, skipped = [], []
+        for m in ANIMA_DL_FILES:
+            (skipped if _anima_existing_ok(m) else todo).append(m)
+        with _anima_dl_lock:
+            _anima_dl.update(total_bytes=sum(m["size"] for m in todo),
+                             done_bytes=0, skipped=[m["label"] for m in skipped],
+                             error=None, finished=None)
+        if not MOCK and todo:
+            root = anima_download_root()
+            root.mkdir(parents=True, exist_ok=True)
+            need = sum(m["size"] for m in todo)
+            free = shutil.disk_usage(root).free
+            if free < need:
+                raise RuntimeError(
+                    f"空き容量不足: 必要{need/1e9:.1f}GB / 空き{free/1e9:.1f}GB")
+        for m in todo:
+            with _anima_dl_lock:
+                _anima_dl.update(file=m["label"], file_done=0,
+                                 file_total=m["size"], speed_bps=0)
+            if MOCK:
+                for i in range(1, 11):
+                    with _anima_dl_lock:
+                        _anima_dl["file_done"] = m["size"] * i // 10
+                        _anima_dl["speed_bps"] = 800_000_000
+                    time.sleep(0.15)
+                _anima_mock_done.add(m["kind"])
+            else:
+                dest = anima_download_root() / m["rel"]
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                part = Path(str(dest) + ".part")
+                part.unlink(missing_ok=True)
+                req = urllib.request.Request(
+                    m["url"], headers={"User-Agent": "TelaGenerationConsole/1.0"})
+                t0, done = time.time(), 0
+                with urllib.request.urlopen(req, timeout=60) as r, \
+                        open(part, "wb") as f:
+                    while True:
+                        chunk = r.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        f.write(chunk); done += len(chunk)
+                        with _anima_dl_lock:
+                            _anima_dl["file_done"] = done
+                            _anima_dl["speed_bps"] = int(
+                                done / max(time.time() - t0, 0.1))
+                if part.stat().st_size != m["size"]:
+                    raise RuntimeError(
+                        f"{m['label']}: サイズ不一致 "
+                        f"{part.stat().st_size} != {m['size']}")
+                if _sha256_file(part) != m["sha256"]:
+                    raise RuntimeError(f"{m['label']}: SHA256不一致。再実行してにゃん")
+                part.replace(dest); part = None
+            with _anima_dl_lock:
+                _anima_dl["done_bytes"] += m["size"]
+                _anima_dl["file_done"] = m["size"]
+        with _anima_dl_lock:
+            _anima_dl.update(finished="done", file=None)
+    except Exception as e:
+        if part is not None:
+            part.unlink(missing_ok=True)
+        with _anima_dl_lock:
+            _anima_dl.update(error=str(e), finished="error", file=None)
+    finally:
+        with _anima_dl_lock:
+            _anima_dl["running"] = False
+
+def start_anima_download():
+    with _anima_dl_lock:
+        if _anima_dl["running"]:
+            return False
+        _anima_dl.update(running=True, error=None, finished=None,
+                         file=None, done_bytes=0, total_bytes=0,
+                         file_done=0, file_total=0, skipped=[])
+    threading.Thread(target=_anima_download_worker, daemon=True).start()
+    return True
+
+# v67: かんたんセットアップ。ComfyUIもAnima重みもTelaに同梱・再配布せず、
+# 利用者の明示操作（ライセンス同意チェック＋ボタン）で公式配布元から直接取得。
+# ComfyUI: GPLv3、公式 https://github.com/Comfy-Org/ComfyUI
+# ポータブル版はバージョン固定＋サイズ＋SHA256検証（GitHub API実測 2026-12-24）。
+COMFY_PORTABLE = {
+    "version": "v0.50.0",
+    "file": "ComfyUI_windows_portable_nvidia.7z",
+    "url": ("https://github.com/Comfy-Org/ComfyUI/releases/download/"
+            "v0.50.0/ComfyUI_windows_portable_nvidia.7z"),
+    "size": 1970315900,
+    "sha256": "ee186ed7678eba4ce4afde6c1d4c0ff8eff708043fa7bf926c2bdb28e7b59f1d",
+    "extracted_gb": 4.5,  # 展開後おおよそ（空き容量チェック用）
+}
+SETUP_DIR = BASE / "comfyui_setup"
+_RUNTIME_FILE = BASE / "anima_runtime.json"
+_anima_runtime = {"comfy_url": None, "models_dir": None}
+try:
+    _saved = json.loads(_RUNTIME_FILE.read_text(encoding="utf-8"))
+    for _k in _anima_runtime:
+        if isinstance(_saved.get(_k), str) and _saved[_k]:
+            _anima_runtime[_k] = _saved[_k]
+except Exception:
+    pass
+
+def _save_anima_runtime():
+    try:
+        _RUNTIME_FILE.write_text(
+            json.dumps(_anima_runtime, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+_anima_setup = {"running": False, "stage": None, "pct": 0, "speed_bps": 0,
+                "message": None, "error": None, "finished": None,
+                "skipped_comfy": False, "comfy_url": None}
+_anima_setup_lock = threading.Lock()
+
+def anima_setup_status():
+    with _anima_setup_lock:
+        return dict(_anima_setup)
+
+def _setup_update(**kw):
+    with _anima_setup_lock:
+        _anima_setup.update(kw)
+
+def _comfy_probe(url, timeout=2):
+    try:
+        with urllib.request.urlopen(url + "/system_stats", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def _detect_existing_comfy():
+    """既存ComfyUIを探す。環境変数指定→保存済み→8189/8188/8190の順。"""
+    cands = []
+    env_url = os.environ.get("TELA_ANIMA_COMFY_URL", "").rstrip("/")
+    if env_url:
+        cands.append(env_url)
+    if _anima_runtime["comfy_url"]:
+        cands.append(_anima_runtime["comfy_url"])
+    port = os.environ.get("TELA_ANIMA_COMFY_PORT", "8189")
+    for p in (port, "8189", "8188", "8190"):
+        u = f"http://127.0.0.1:{p}"
+        if u not in cands:
+            cands.append(u)
+    for u in cands:
+        if _comfy_probe(u):
+            return u
+    return None
+
+def _free_port(start=8189):
+    import socket
+    for p in range(start, start + 50):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    raise RuntimeError("空きポートが見つからないにゃん（8189〜8238）")
+
+def _setup_download(url, dest, size, sha256, stage_label):
+    part = Path(str(dest) + ".part")
+    part.unlink(missing_ok=True)
+    req = urllib.request.Request(
+        url, headers={"User-Agent": "TelaGenerationConsole/1.0"})
+    t0, done = time.time(), 0
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r, open(part, "wb") as f:
+            while True:
+                chunk = r.read(1024 * 1024)
+                if not chunk:
+                    break
+                f.write(chunk); done += len(chunk)
+                _setup_update(
+                    stage=stage_label,
+                    pct=min(99, done * 100 // size) if size else 0,
+                    speed_bps=int(done / max(time.time() - t0, 0.1)))
+        if part.stat().st_size != size:
+            raise RuntimeError(f"サイズ不一致 {part.stat().st_size} != {size}")
+        if _sha256_file(part) != sha256:
+            raise RuntimeError("SHA256不一致。再実行してにゃん")
+        part.replace(dest)
+    except Exception:
+        part.unlink(missing_ok=True)
+        raise
+
+def _extract_7z(archive, dest_dir):
+    """Windows標準tar.exe（libarchive）優先。無ければ7-Zip公式の
+    7zr.exe（LGPL、単体展開ツール）を取得して使う。"""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    tar = shutil.which("tar") or r"C:\Windows\System32\tar.exe"
+    if Path(tar).is_file():
+        r = subprocess.run([tar, "-xf", str(archive), "-C", str(dest_dir)],
+                           capture_output=True, text=True, timeout=1800)
+        if r.returncode == 0:
+            return "tar.exe"
+    seven = shutil.which("7z") or shutil.which("7zr")
+    for cand in (r"C:\Program Files\7-Zip\7z.exe",
+                 r"C:\Program Files (x86)\7-Zip\7z.exe"):
+        if not seven and Path(cand).is_file():
+            seven = cand
+    if not seven:
+        seven = str(SETUP_DIR / "7zr.exe")
+        if not Path(seven).is_file():
+            req = urllib.request.Request(
+                "https://www.7-zip.org/a/7zr.exe",
+                headers={"User-Agent": "TelaGenerationConsole/1.0"})
+            with urllib.request.urlopen(req, timeout=60) as resp, \
+                    open(seven, "wb") as f:
+                shutil.copyfileobj(resp, f)
+    r = subprocess.run([seven, "x", "-y", f"-o{dest_dir}", str(archive)],
+                       capture_output=True, text=True, timeout=1800)
+    if r.returncode != 0:
+        raise RuntimeError(f"展開に失敗したにゃん: {(r.stderr or r.stdout)[:300]}")
+    return "7-Zip"
+
+def _launch_setup_comfy(portable_root):
+    py = portable_root / "python_embeded" / "python.exe"
+    main = portable_root / "ComfyUI" / "main.py"
+    if not py.is_file() or not main.is_file():
+        raise RuntimeError(f"展開結果が想定と違うにゃん: {portable_root}")
+    port = _free_port(8189)
+    log = open(SETUP_DIR / "comfyui_setup.log", "ab")
+    kw = {"cwd": str(portable_root), "stdout": log, "stderr": log}
+    if os.name == "nt":
+        kw["creationflags"] = 0x08000000  # CREATE_NO_WINDOW
+    subprocess.Popen(
+        [str(py), "-s", str(main), "--listen", "127.0.0.1",
+         "--port", str(port)], **kw)
+    url = f"http://127.0.0.1:{port}"
+    deadline = time.time() + 300
+    while time.time() < deadline:
+        if _comfy_probe(url, timeout=3):
+            return url
+        time.sleep(3)
+    raise RuntimeError(
+        f"ComfyUIが5分以内に起動しなかったにゃん。ログ: {SETUP_DIR / 'comfyui_setup.log'}")
+
+def _anima_setup_worker():
+    try:
+        if MOCK:
+            existing = os.environ.get("TELA_MOCK_COMFY_OK") == "1"
+            _setup_update(stage="既存ComfyUIを確認中", pct=5)
+            time.sleep(0.3)
+            if existing:
+                _setup_update(skipped_comfy=True,
+                              message="既存のComfyUIを使うにゃん（DLスキップ）")
+            else:
+                for stage, pct in (("ComfyUIをダウンロード中", 40),
+                                   ("ComfyUIを展開中", 60),
+                                   ("ComfyUIを起動中", 75)):
+                    _setup_update(stage=stage, pct=pct,
+                                  speed_bps=800_000_000)
+                    time.sleep(0.3)
+            _setup_update(stage="Animaモデルをダウンロード中", pct=90)
+            # モデルDLは既存ワーカーを同期実行（モック進捗込み）
+            _anima_download_worker()
+            if anima_download_status()["finished"] != "done":
+                raise RuntimeError(anima_download_status()["error"] or "モデルDL失敗")
+            _setup_update(stage="完了", pct=100, finished="done",
+                          comfy_url=anima_comfy_base(),
+                          message="生成できます")
+            return
+        _setup_update(stage="既存ComfyUIを確認中", pct=2, speed_bps=0)
+        existing = _detect_existing_comfy()
+        if existing:
+            _anima_runtime["comfy_url"] = existing
+            _save_anima_runtime()
+            _setup_update(skipped_comfy=True, comfy_url=existing,
+                          message=f"既存のComfyUI（{existing}）を使うにゃん")
+        else:
+            portable_root = SETUP_DIR / "ComfyUI_windows_portable"
+            if not (portable_root / "python_embeded" / "python.exe").is_file():
+                SETUP_DIR.mkdir(parents=True, exist_ok=True)
+                anima_need = sum(m["size"] for m in ANIMA_DL_FILES
+                                 if not _anima_existing_ok(m))
+                need = (COMFY_PORTABLE["size"]
+                        + int(COMFY_PORTABLE["extracted_gb"] * 1e9)
+                        + anima_need)
+                free = shutil.disk_usage(SETUP_DIR).free
+                if free < need:
+                    raise RuntimeError(
+                        f"空き容量不足: 必要約{need/1e9:.1f}GB / 空き{free/1e9:.1f}GB")
+                archive = SETUP_DIR / COMFY_PORTABLE["file"]
+                if not (archive.is_file()
+                        and archive.stat().st_size == COMFY_PORTABLE["size"]
+                        and _sha256_file(archive) == COMFY_PORTABLE["sha256"]):
+                    _setup_download(COMFY_PORTABLE["url"], archive,
+                                    COMFY_PORTABLE["size"],
+                                    COMFY_PORTABLE["sha256"],
+                                    "ComfyUIをダウンロード中")
+                _setup_update(stage="ComfyUIを展開中", pct=55, speed_bps=0)
+                _extract_7z(archive, SETUP_DIR)
+            _setup_update(stage="ComfyUIを起動中", pct=70, speed_bps=0)
+            url = _launch_setup_comfy(portable_root)
+            _anima_runtime["comfy_url"] = url
+            _anima_runtime["models_dir"] = str(
+                portable_root / "ComfyUI" / "models")
+            _save_anima_runtime()
+            _setup_update(comfy_url=url,
+                          message=f"ComfyUIを起動したにゃん（{url}）")
+        _setup_update(stage="Animaモデルをダウンロード中", pct=80)
+        # 別経路でDL中なら終わるまで待つ
+        while anima_download_status()["running"]:
+            time.sleep(2)
+        _anima_download_worker()
+        dl = anima_download_status()
+        if dl["finished"] != "done":
+            raise RuntimeError(dl["error"] or "モデルDLに失敗したにゃん")
+        st = anima_status()
+        if not (st["comfy_ok"] and st["ready"]):
+            raise RuntimeError("セットアップ後の確認で生成可能状態にならなかったにゃん")
+        _setup_update(stage="完了", pct=100, finished="done",
+                      message="生成できます")
+    except Exception as e:
+        _setup_update(error=str(e), finished="error")
+    finally:
+        _setup_update(running=False)
+
+def start_anima_setup():
+    with _anima_setup_lock:
+        if _anima_setup["running"]:
+            return False
+        _anima_setup.update(running=True, stage=None, pct=0, speed_bps=0,
+                            message=None, error=None, finished=None,
+                            skipped_comfy=False, comfy_url=None)
+    threading.Thread(target=_anima_setup_worker, daemon=True).start()
+    return True
+
+
+ANIMA_EXPAND_SYSTEM = """You are a prompt engineer for Anima, an anime text-to-image model trained on Danbooru-style tags plus natural-language captions.
+Convert the user's Japanese (or English) idea into ONE English prompt.
+Format: quality/safety tags first, then subject count tag (1girl/1boy/no humans), then Danbooru-style general tags (lowercase, spaces not underscores, comma separated), then one or two natural English sentences describing scene, pose, expression, lighting and mood.
+The safety tag is given by the user and must appear verbatim near the start.
+Keep the user's intent faithfully; do not add characters, text, logos or watermarks.
+Output ONLY the prompt. No explanation, no markdown, no quotes."""
+
+def anima_expand(idea, safety, model):
+    if MOCK:
+        return (f"masterpiece, best quality, {safety}, 1girl, solo, "
+                f"soft pastel colors, gentle smile. {idea}"), 0.0
+    models = ensure_ollama()
+    if model not in models:
+        raise RuntimeError(f"モデル {model} がPCに無い。入っているもの: {', '.join(models)}")
+    t0 = time.time()
+    r = ollama_json("/api/chat", {
+        "model": model, "stream": False, "think": False, "keep_alive": "2m",
+        "options": {"temperature": 0.4, "num_predict": 500, "num_ctx": 8192},
+        "messages": [{"role": "system", "content": ANIMA_EXPAND_SYSTEM},
+                     {"role": "user", "content":
+                      f"Safety tag: {safety}\nIdea:\n{idea}"}]}, timeout=300)
+    text = ((r.get("message") or {}).get("content") or "").strip()
+    text = re.sub(r"(?is)<think>.*?</think>", "", text).strip()
+    text = re.sub(r"^```(?:text|markdown)?\s*|\s*```$", "", text).strip()
+    if not text:
+        raise RuntimeError("Ollamaから空の返答だったにゃん。もう一度変換してにゃん")
+    if safety not in text.lower():
+        text = f"masterpiece, best quality, {safety}, " + text
+    return text, round(time.time() - t0, 1)
+
+def anima_build_graph(p):
+    """p: 正規化済みパラメータ。ComfyUI APIグラフを返す。"""
+    g = {}
+    nid = [0]
+    def node(cls, **inputs):
+        nid[0] += 1
+        g[str(nid[0])] = {"class_type": cls, "inputs": inputs}
+        return str(nid[0])
+    model_kind = p["model"]
+    if model_kind == "mid" and anima_file_path("merged"):
+        model_node = node("UNETLoader",
+                          unet_name=ANIMA_FILES["merged"][1],
+                          weight_dtype="default")
+    elif model_kind == "mid":
+        a = node("UNETLoader", unet_name=ANIMA_FILES["turbo"][1],
+                 weight_dtype="default")
+        b = node("UNETLoader", unet_name=ANIMA_FILES["aesthetic"][1],
+                 weight_dtype="default")
+        model_node = node("ModelMergeSimple", model1=[a, 0], model2=[b, 0],
+                          ratio=0.5)
+    else:
+        model_node = node("UNETLoader",
+                          unet_name=ANIMA_FILES[model_kind][1],
+                          weight_dtype="default")
+    for e in p["loras"]:
+        if e.get("enabled", True):
+            model_node = node("LoraLoaderModelOnly", model=[model_node, 0],
+                              lora_name=e["file"],
+                              strength_model=e["strength"])
+    clip = node("CLIPLoader", clip_name=ANIMA_FILES["clip"][1],
+                type="stable_diffusion")
+    vae = node("VAELoader", vae_name=ANIMA_FILES["vae"][1])
+    pos = node("CLIPTextEncode", clip=[clip, 0], text=p["prompt"])
+    neg = node("CLIPTextEncode", clip=[clip, 0], text=p["negative"])
+    if p.get("ref_name"):
+        # img2img: 参照画像を指定サイズへ中央クロップで合わせてから潜在化
+        load = node("LoadImage", image=p["ref_name"])
+        scale = node("ImageScale", image=[load, 0], upscale_method="lanczos",
+                     width=p["width"], height=p["height"], crop="center")
+        latent = node("VAEEncode", pixels=[scale, 0], vae=[vae, 0])
+        denoise = p.get("denoise", 0.55)
+    else:
+        latent = node("EmptyLatentImage", width=p["width"],
+                      height=p["height"], batch_size=1)
+        denoise = 1.0
+    sample = node("KSampler", model=[model_node, 0], positive=[pos, 0],
+                  negative=[neg, 0], latent_image=[latent, 0],
+                  seed=p["seed"], steps=p["steps"], cfg=p["cfg"],
+                  sampler_name="er_sde", scheduler="simple", denoise=denoise)
+    dec = node("VAEDecode", samples=[sample, 0], vae=[vae, 0])
+    node("SaveImage", images=[dec, 0], filename_prefix="tela_anima")
+    return g
+
+def _anima_http(path, payload=None, timeout=30):
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(anima_comfy_base() + path, data=data,
+        headers={"Content-Type": "application/json"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read()
+
+def _anima_upload_image(path):
+    """参照画像をComfyUI /upload/image へ送り、登録名を返す。"""
+    import uuid as _uuid
+    boundary = "----tela" + _uuid.uuid4().hex
+    data = Path(path).read_bytes()
+    name = Path(path).name
+    body = (f"--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="image"; '
+            f'filename="{name}"\r\n'
+            f"Content-Type: image/png\r\n\r\n").encode() + data + \
+           (f"\r\n--{boundary}\r\n"
+            f'Content-Disposition: form-data; name="overwrite"\r\n\r\n'
+            f"true\r\n--{boundary}--\r\n").encode()
+    req = urllib.request.Request(
+        anima_comfy_base() + "/upload/image", data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        resp = json.loads(r.read())
+    sub = resp.get("subfolder") or ""
+    return f"{sub}/{resp['name']}" if sub else resp["name"]
+
+def anima_run_job(job):
+    job["status"] = "running"; job["started"] = time.time()
+    job["stage"] = "生成中"
+    try:
+        if MOCK:
+            time.sleep(1)
+            src = BASE / "cyber_preview_20261219.png"
+            out = ANIMA_DIR / f"{job['id']}.png"
+            if src.is_file():
+                shutil.copy2(src, out)
+            else:
+                out.write_bytes(b"\x89PNG\r\n\x1a\n")
+            job["out_path"] = str(out)
+        else:
+            if job["params"].get("ref_path"):
+                job["params"]["ref_name"] = _anima_upload_image(
+                    job["params"]["ref_path"])
+            graph = anima_build_graph(job["params"])
+            try:
+                resp = json.loads(_anima_http("/prompt", {"prompt": graph}))
+            except Exception as e:
+                raise RuntimeError(
+                    f"ComfyUI（{anima_comfy_base()}）に接続できないにゃん。"
+                    f"ComfyUIを起動してから再試行してにゃん: {e}")
+            pid = resp.get("prompt_id")
+            if not pid:
+                raise RuntimeError(f"ComfyUIがジョブを受け付けなかったにゃん: {resp}")
+            job["comfy_prompt_id"] = pid
+            deadline = time.time() + 1800
+            while time.time() < deadline:
+                hist = json.loads(_anima_http(f"/history/{pid}"))
+                if pid in hist:
+                    entry = hist[pid]
+                    status = entry.get("status") or {}
+                    if status.get("status_str") == "error":
+                        raise RuntimeError(f"ComfyUI生成エラー: {status}")
+                    imgs = []
+                    for out_node in (entry.get("outputs") or {}).values():
+                        imgs += out_node.get("images") or []
+                    if not imgs:
+                        raise RuntimeError("ComfyUIから画像が返らなかったにゃん")
+                    im = imgs[0]
+                    from urllib.parse import urlencode
+                    q = urlencode({"filename": im["filename"],
+                                   "subfolder": im.get("subfolder", ""),
+                                   "type": im.get("type", "output")})
+                    data = _anima_http("/view?" + q, timeout=60)
+                    out = ANIMA_DIR / f"{job['id']}.png"
+                    out.write_bytes(data)
+                    job["out_path"] = str(out)
+                    break
+                time.sleep(2)
+            else:
+                raise RuntimeError("ComfyUI生成が30分を超えたにゃん")
+        job["stage"] = "保存中"
+        copy_to_save_dir(job, Path(job["out_path"]))
+        job["status"] = "done"; job["stage"] = "完了"
+    except Exception as e:
+        job["status"] = "error"; job["error"] = str(e); job["stage"] = "失敗"
+    job["elapsed"] = round(time.time() - job["started"], 1)
+    _anima_save_history()
+
+def anima_make_merged():
+    """Turbo+Aesthetic 50:50 を単一ファイルへ焼く（8GB VRAM用）。
+    torch/safetensors が無い環境では案内エラーを返す。"""
+    turbo, aes = anima_file_path("turbo"), anima_file_path("aesthetic")
+    if not turbo or not aes:
+        raise RuntimeError("TurboとAestheticの両モデル配置が先に要るにゃん")
+    try:
+        import torch
+        from safetensors.torch import load_file, save_file
+    except Exception:
+        raise RuntimeError(
+            "このPythonにtorch/safetensorsが無いためマージ作成できないにゃん。"
+            "ComfyUI同梱Pythonでサーバーを起動するか、ModelMergeSimple"
+            "（両モデル同時ロード・VRAM約9.3GB）で生成してにゃん")
+    a, b = load_file(str(turbo)), load_file(str(aes))
+    merged = {k: ((a[k].float() + b[k].float()) / 2).to(a[k].dtype)
+              for k in a}
+    dest = turbo.parent / ANIMA_FILES["merged"][1]
+    save_file(merged, str(dest), metadata={"format": "pt"})
+    return str(dest)
+
 
 EXPAND_SYSTEM = """You are an expert prompt engineer for MiniMax H3 image-to-video generation (tela).
 Convert the user's short idea (Japanese or English) into ONE detailed English video prompt.
@@ -4449,6 +5195,98 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .lorarow.incompat{opacity:.45}
 .lorareason{font-size:11px;color:var(--muted)}
 @media(max-width:760px){.lorarow{grid-template-columns:minmax(0,1fr) 110px 56px auto auto auto auto}}
+
+/* ===== v69: Anima image mode = video-mode layout, readable buttons all themes ===== */
+.modetabs button{width:auto;padding:10px 18px;background:rgba(0,229,255,.10);
+ border:1px solid rgba(0,229,255,.45);color:#eaf7ff}
+.modetabs button.on{background:linear-gradient(95deg,var(--cyan),var(--violet));color:#02131a;border-color:transparent}
+#animaPanel button{background:rgba(0,229,255,.12);border:1px solid rgba(0,229,255,.5);
+ color:#eaf7ff;padding:12px 14px;font-size:14px}
+#animaPanel button:hover:not(:disabled){background:rgba(0,229,255,.24)}
+#animaPanel button:disabled{opacity:.45}
+#animaPanel #animaExpand{background:linear-gradient(95deg,var(--violet),var(--magenta));color:#fff;border:0;
+ box-shadow:0 0 22px rgba(138,92,255,.35);padding:13px 10px}
+#animaPanel #animaGo{margin-top:20px;padding:19px 12px;font-size:19px;color:#02131a;border:0;
+ background:linear-gradient(95deg,var(--cyan),#35b6ff 45%,var(--violet));
+ box-shadow:0 0 30px rgba(0,229,255,.35)}
+#animaPanel #animaSetup,#animaPanel #animaDl{color:#021a10;border:0;background:linear-gradient(95deg,var(--green),var(--cyan))}
+#animaPanel #animaRefClear,#animaPanel .al-del{background:rgba(255,56,96,.18);border:1px solid rgba(255,56,96,.55);color:#ffb3c2}
+#animaPanel .lorarow{display:flex;gap:8px;align-items:center;margin-top:8px}
+#animaPanel .lorarow select{flex:1}#animaPanel .lorarow input[type=range]{flex:0 0 110px}
+#animaPanel .loraval{font:700 12px ui-monospace,Consolas,monospace;color:var(--cyan);min-width:38px}
+#animaIdea{min-height:104px}
+#animaPrompt{min-height:150px;font-family:ui-monospace,Consolas,monospace;font-size:13px}
+#animaExpandStatus{min-height:20px;color:#9be9ff}
+.anima-state{display:flex;align-items:center;gap:10px;margin-top:14px;padding:11px 12px;
+ border:1px solid rgba(0,255,163,.45);background:rgba(0,255,163,.07);font-weight:800;font-size:14px}
+.anima-state.busy{border-color:rgba(255,56,96,.65);background:rgba(255,56,96,.12)}
+.anima-state.converting{border-color:rgba(255,196,0,.6);background:rgba(255,196,0,.10)}
+.anima-dot{width:13px;height:13px;border-radius:50%;background:var(--green);flex:none;box-shadow:0 0 14px var(--green)}
+.anima-state.busy .anima-dot{background:var(--red);box-shadow:0 0 14px var(--red);animation:pulse 1s infinite}
+.anima-state.converting .anima-dot{background:var(--amber);box-shadow:0 0 14px var(--amber);animation:pulse 1s infinite}
+.anima-pct{margin-left:auto;font:800 22px ui-monospace,Consolas,monospace;color:var(--cyan)}
+.anima-state.busy .anima-pct{color:#ff8fa8}
+.anima-sub{display:block;font-size:11.5px;font-weight:400;color:var(--muted);margin-top:2px}
+#animaHistory h2{font-size:14px;letter-spacing:.16em;margin:18px 0 8px;color:#cfe9ff}
+#animaHistory h2::before{content:"▸ ";color:var(--magenta)}
+.ahist{display:flex;gap:10px;align-items:center;padding:8px;margin-top:8px;cursor:pointer;
+ background:rgba(2,7,18,.8);border:1px solid var(--line2);border-left:3px solid var(--violet)}
+.ahist:hover{border-color:var(--cyan)}
+.ahist.selected{outline:2px solid var(--magenta);outline-offset:1px}
+.ahist img{width:96px;aspect-ratio:16/10;object-fit:cover;flex:none;background:#000;border:1px solid var(--line2)}
+.ahist .ameta{flex:1;min-width:0;font-size:12px;color:var(--muted);line-height:1.65}
+.ahist .ameta b{color:var(--text);font-size:12.5px}
+.ahist .aprompt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#c9def8}
+details.advanced{margin-top:12px;border:1px solid var(--line2);padding:10px 12px}
+details.advanced summary{cursor:pointer;font-weight:800;font-size:13px;color:var(--text)}
+/* light / pastel: dark text on light buttons, white text on saturated buttons */
+body[data-theme="light"] .modetabs button,body[data-theme="pastel"] .modetabs button{
+ background:#eef2f7;color:#24344d;border-color:#b9cbe4}
+body[data-theme="light"] .modetabs button.on{background:linear-gradient(95deg,#2563eb,#7c3aed);color:#fff}
+body[data-theme="pastel"] .modetabs button{background:#fff0f7;color:#5c3549;border-color:#f3c6dd}
+body[data-theme="pastel"] .modetabs button.on{background:linear-gradient(95deg,#f472b6,#c084fc);color:#fff}
+body[data-theme="light"] #animaPanel button{background:#e8f0fe;border:1px solid #b9cbe4;color:#1e3a5f}
+body[data-theme="light"] #animaPanel button:hover:not(:disabled){background:#d7e6fd}
+body[data-theme="pastel"] #animaPanel button{background:#ffe4f1;border:1px solid #f0a8cb;color:#6d2447}
+body[data-theme="pastel"] #animaPanel button:hover:not(:disabled){background:#ffd3e8}
+body[data-theme="light"] #animaPanel #animaPanel #animaExpand{background:linear-gradient(95deg,#7c3aed,#db2777);color:#fff;border:0}
+body[data-theme="pastel"] #animaPanel #animaPanel #animaExpand{background:linear-gradient(95deg,#c084fc,#f472b6);color:#fff;border:0}
+body[data-theme="light"] #animaPanel #animaGo{background:linear-gradient(95deg,#2563eb,#7c3aed);color:#fff;border:0}
+body[data-theme="pastel"] #animaPanel #animaGo{background:linear-gradient(95deg,#f472b6,#c084fc 55%,#7dd3fc);color:#fff;border:0}
+body[data-theme="light"] #animaPanel #animaSetup,body[data-theme="light"] #animaPanel #animaDl{
+ background:linear-gradient(95deg,#059669,#2563eb);color:#fff;border:0}
+body[data-theme="pastel"] #animaPanel #animaSetup,body[data-theme="pastel"] #animaPanel #animaDl{
+ background:linear-gradient(95deg,#34d399,#f472b6);color:#fff;border:0}
+body[data-theme="light"] #animaPanel #animaRefClear,body[data-theme="light"] #animaPanel .al-del{
+ background:#fff1f2;border:1px solid #fda4af;color:#9f1239}
+body[data-theme="pastel"] #animaPanel #animaRefClear,body[data-theme="pastel"] #animaPanel .al-del{
+ background:#fff1f2;border:1px solid #fecdd3;color:#9f1239}
+body[data-theme="light"] #animaPanel #animaExpandStatus{color:#2563eb}
+body[data-theme="pastel"] #animaPanel #animaExpandStatus{color:#be185d}
+body[data-theme="light"] #animaHistory h2{color:#24344d}
+body[data-theme="pastel"] #animaHistory h2{color:#5c3549}
+body[data-theme="light"] .ahist{background:#fbfdff;border-color:#dbe5f2}
+body[data-theme="pastel"] .ahist{background:#fffafd;border-color:#f6d7e8}
+body[data-theme="light"] .ahist .aprompt{color:#334155}
+body[data-theme="pastel"] .ahist .aprompt{color:#7a4a63}
+body[data-theme="light"] .anima-state{background:#ecfdf5;border-color:#6ee7b7;color:#17233b}
+body[data-theme="light"] .anima-state.busy{background:#fff1f2;border-color:#fda4af}
+body[data-theme="light"] .anima-state.converting{background:#fffbeb;border-color:#fcd34d}
+body[data-theme="pastel"] .anima-state{background:#ecfdf5;border-color:#a7f3d0;color:#4a2b3d}
+body[data-theme="pastel"] .anima-state.busy{background:#fff1f2;border-color:#fecdd3}
+body[data-theme="pastel"] .anima-state.converting{background:#fffbeb;border-color:#fde68a}
+body[data-theme="light"] .anima-pct,body[data-theme="light"] .anima-state.busy .anima-pct{color:#111827}
+body[data-theme="pastel"] .anima-pct,body[data-theme="pastel"] .anima-state.busy .anima-pct{color:#24131d}
+body[data-theme="noir"] .modetabs button{background:#171717;color:#e5e5e5;border-color:rgba(255,255,255,.25)}
+body[data-theme="noir"] .modetabs button.on{background:#f97316;color:#111;border-color:transparent}
+body[data-theme="noir"] #animaPanel button{background:#262626;border:1px solid rgba(255,255,255,.3);color:#f5f5f5}
+body[data-theme="noir"] #animaPanel #animaPanel #animaExpand{background:linear-gradient(95deg,#404040,#f97316);color:#fff;border:0}
+body[data-theme="noir"] #animaPanel #animaGo{background:linear-gradient(95deg,#f5f5f5,#d4d4d4 50%,#f97316);color:#111;border:0}
+body[data-theme="noir"] #animaPanel #animaSetup,body[data-theme="noir"] #animaPanel #animaDl{
+ background:linear-gradient(95deg,#a3e635,#f97316);color:#111;border:0}
+body[data-theme="noir"] #animaPanel #animaExpandStatus{color:#fdba74}
+body[data-theme="noir"] .ahist{background:#0a0a0a}
+body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
 </style></head><body data-state="idle" data-theme="mio"><div class="mio-sparks" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i><i></i><i></i><i></i></div><div class="shell">
 
 <header class="topbar">
@@ -4509,6 +5347,10 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
  </div>
 </div>
 
+<div class="modetabs" style="display:flex;gap:8px;margin:10px 0">
+ <button type="button" id="tabVideo" style="width:auto;padding:10px 18px">🎬 動画</button>
+ <button type="button" id="tabImage" style="width:auto;padding:10px 18px">🖼 画像（Anima）</button>
+</div>
 <main class="grid">
  <!-- 01 INPUT + 04 SYSTEM (left column) -->
  <div class="colstack">
@@ -4711,10 +5553,116 @@ select{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
   </div>
   <div id="queuePanel"><h2>キュー</h2><div id="queueList"></div></div>
   <div id="myJobs"><h2>投入したジョブ</h2><div id="myJobList"></div></div>
-  <div class="note">目安：<b>1024×576・5.2秒で約130秒</b>。キュー最大20件にゃん。</div>
+  <div class="note">目安：<b>1024×576・5秒で約2分20秒、8秒で約3分30秒、10秒で約4分50秒</b>（条件で変動）。進捗%は推定で、推定を超えたら「仕上げ中」と表示するにゃん。完了後はジョブカードとOUTPUT MONITORに所要時間が残るにゃん。キュー最大20件にゃん。</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v63 FFMPEG AUTODISCOVER + PORT FALLBACK + MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<main class="grid" id="animaPanel" style="display:none">
+ <!-- 01 INPUT + 04 SYSTEM (left column, same as video mode) -->
+ <div class="colstack">
+ <section class="panel">
+  <div class="phead"><span class="pnum">01</span><span class="ptitle">入力・モデル</span><span class="pen">INPUT / MODEL</span></div>
+  <div id="animaStatus" class="note" style="margin-top:8px">モデル配置を確認中…</div>
+  <details class="advanced" id="animaSetupBox">
+   <summary>⚙ セットアップ／モデルDL</summary>
+   <div class="note"><b>かんたんセットアップ</b>：ComfyUIやAnimaを持っていなくても、下のボタンで公式配布元から自動ダウンロードして生成できる状態まで用意するにゃん（既存のComfyUIがあればそれを使うにゃん）。ComfyUI（GPLv3、公式: https://github.com/Comfy-Org/ComfyUI ）もAnimaモデル（非商用ライセンス・生成画像は商用利用可、公式: https://huggingface.co/circlestone-labs/Anima ）もTelaには同梱されていないにゃん。必要な空き容量は約17GBにゃん。</div>
+   <label style="display:flex;gap:8px;align-items:center;font-weight:400"><input id="animaSetupConsent" type="checkbox" style="width:auto"> 両ライセンスを確認して同意する</label>
+   <button id="animaSetup" type="button" disabled>⚙ かんたんセットアップ</button>
+   <div id="animaSetupStatus" class="note"></div>
+   <div class="note">モデル一式（Turbo／Aesthetic／テキストエンコーダー／VAE、合計約9.8GB）は公式Hugging Faceから直接ダウンロードできるにゃん（配置済みファイルはスキップ）。</div>
+   <label style="display:flex;gap:8px;align-items:center;font-weight:400"><input id="animaDlConsent" type="checkbox" style="width:auto"> ライセンスを確認して同意する</label>
+   <button id="animaDl" type="button" disabled>⬇ モデル一式DL</button>
+   <div id="animaDlStatus" class="note"></div>
+  </details>
+  <label>モデル<span class="en">MODEL</span></label>
+  <select id="animaModel">
+   <option value="turbo">Turbo（10step・CFG1・高速）</option>
+   <option value="aesthetic">Aesthetic（30step・CFG4・淡い）</option>
+   <option value="mid">中間マージ（16step・CFG2）</option>
+  </select>
+  <div class="note">中間マージは単一ファイルがあれば8GB VRAMでも動くにゃん。無い場合は両モデル同時ロードでVRAM約9.3GB使うにゃん。
+   <button type="button" id="animaMerge" style="width:auto;padding:6px 10px;margin-top:6px">中間マージ単一ファイルを作成</button></div>
+  <label>参照画像（img2img・任意）<span class="en">REFERENCE IMAGE</span></label>
+  <div id="animaRefDrop" class="note" style="border:1px dashed var(--line);border-radius:8px;padding:14px;text-align:center;cursor:pointer;margin-top:0">
+   ここに画像をドラッグ＆ドロップ、またはクリックして選択するにゃん<br>
+   <span>選択したサイズへ中央クロップで合わせて生成するにゃん。顔や衣装を寄せたい時に使うにゃん。</span>
+   <img id="animaRefImg" alt="" style="display:none;max-width:220px;max-height:220px;margin:10px auto 0;border-radius:6px">
+  </div>
+  <input id="animaRefFile" type="file" accept="image/png,image/jpeg,image/webp" style="display:none">
+  <label>参照の強さ（denoise）<span class="en">DENOISE</span></label>
+  <input id="animaDenoise" type="range" min="0.3" max="0.9" step="0.05" value="0.55">
+  <div class="note" style="margin-top:4px"><span id="animaDenoiseVal">0.55</span>（小さいほど参照画像に近く、大きいほどプロンプト優先で変わるにゃん）</div>
+  <button id="animaRefClear" type="button" style="display:none;margin-top:8px">参照画像を削除</button>
+  <div class="sbhead" style="margin-top:16px"><span class="sbtitle">🛠 LoRA（複数可）</span>
+   <button type="button" id="animaLoraAdd" style="width:auto;padding:7px 10px">＋ LoRAを追加</button>
+   <button type="button" id="animaLoraRefresh" style="width:auto;padding:7px 10px">↻ 一覧更新</button></div>
+  <div id="animaLoraRows"></div>
+ </section>
+ <div id="animaSysmonSlot"></div>
+ </div>
+
+ <!-- 02 PROMPT -->
+ <section class="panel violet">
+  <div class="phead"><span class="pnum">02</span><span class="ptitle">プロンプト</span><span class="pen">PROMPT ENGINE</span></div>
+  <label>日本語の説明<span class="en">IDEA → PROMPT</span></label>
+  <textarea id="animaIdea" placeholder="例：午後の教室の窓際で本を持つ女性、柔らかい水彩風"></textarea>
+  <div class="row convert">
+   <div><label>安全タグ<span class="en">SAFETY</span></label>
+    <select id="animaSafety"><option value="safe">safe</option><option value="sensitive">sensitive</option><option value="nsfw">nsfw</option></select></div>
+   <div><button id="animaExpand" type="button">✨ プロンプトに変換</button></div>
+  </div>
+  <div id="animaExpandStatus" class="note"></div>
+  <label>プロンプト（編集OK）<span class="en">FINAL PROMPT</span></label>
+  <textarea id="animaPrompt" placeholder="masterpiece, best quality, safe, 1girl, ..."></textarea>
+  <label>ネガティブ<span class="en">NEGATIVE</span></label>
+  <textarea id="animaNegative" style="min-height:48px">worst quality, low quality, harsh contrast, oversaturated, photorealistic, 3d, blurry, bad hands, extra fingers</textarea>
+  <div class="row">
+   <div><label>サイズ<span class="en">SIZE</span></label>
+    <select id="animaSize">
+     <option value="1536x864">1536×864（16:9）</option>
+     <option value="1216x832">1216×832（約3:2）</option>
+     <option value="1024x1024">1024×1024（1:1）</option>
+     <option value="832x1216">832×1216（約2:3）</option>
+     <option value="864x1536">864×1536（9:16）</option>
+     <option value="custom">自由指定</option>
+    </select></div>
+   <div><label>ステップ<span class="en">STEPS</span></label><input id="animaSteps" type="number" min="1" max="60" value="10"></div>
+   <div><label>CFG<span class="en">CFG</span></label><input id="animaCfg" type="number" min="0" max="12" step="0.5" value="1"></div>
+  </div>
+  <div class="row" id="animaCustomSize" style="display:none">
+   <div><label>幅<span class="en">WIDTH</span></label><input id="animaW" type="number" min="256" max="2048" step="64" value="1216"></div>
+   <div><label>高さ<span class="en">HEIGHT</span></label><input id="animaH" type="number" min="256" max="2048" step="64" value="832"></div>
+   <div></div>
+  </div>
+  <div class="row">
+   <div><label>シード（-1=ランダム）<span class="en">SEED</span></label><input id="animaSeed" type="number" value="-1"></div>
+   <div></div><div></div>
+  </div>
+  <button id="animaGo" type="button">▶ 画像を生成する</button>
+  <div class="anima-state" id="animaState"><span class="anima-dot"></span>
+   <span><span id="animaStateText">生成できます</span>
+   <span class="anima-sub" id="animaStateSub">日本語説明→変換→生成の順に進めるにゃん</span></span>
+   <span class="anima-pct" id="animaPct"></span></div>
+  <div class="barwrap" id="animaBarWrap" style="display:none"><div class="jbar" id="animaBar"></div></div>
+  <div id="animaJobStatus" class="note"></div>
+  <div class="flow">
+   <div><span>STEP 1</span>入力・モデル</div><div><span>STEP 2</span>変換・確認</div>
+   <div><span>STEP 3</span>生成</div><div><span>STEP 4</span>プレビュー・履歴</div>
+  </div>
+ </section>
+
+ <!-- 03 OUTPUT -->
+ <section class="panel pink output">
+  <div class="phead"><span class="pnum">03</span><span class="ptitle">出力・履歴</span><span class="pen">OUTPUT / HISTORY</span></div>
+  <div id="animaKeySlot"></div>
+  <div class="monitor"><div class="monitor-tag">OUTPUT MONITOR</div>
+   <div class="monitor-body" id="animaMonitorBody"><div id="animaPlaceholder">▷<span>完成画像がここに出るにゃん</span></div><img id="animaImg" class="outimg" style="display:none" alt=""></div>
+   <div class="monitor-nav" id="animaMonitorNav"></div>
+   <div class="monitor-cap" id="animaCap"></div></div>
+  <div id="animaHistory"><h2>生成履歴</h2><div id="animaHistoryList"><div class="note">まだ履歴が無い（実行キーを入れると読み込む）にゃん</div></div></div>
+  <div class="note">Anima: 生成画像は商用利用可、モデル自体は非商用ライセンスにゃん。公式: https://huggingface.co/circlestone-labs/Anima</div>
+ </section>
+</main>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v69 IMAGE UI VIDEO-LAYOUT + HISTORY + ANIMA IMG2IMG REFERENCE + COMFYUI AUTO-SETUP + ANIMA IMAGE MODE + TIMING DISPLAY + HONEST PROGRESS + FFMPEG AUTODISCOVER + PORT FALLBACK + MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -5145,6 +6093,7 @@ document.addEventListener("keydown",e=>{if(e.key==="Escape"){
  settingsPanel.classList.remove("open");settingsBtn.setAttribute("aria-expanded","false");}});
 applyLang(LANG,false);
 
+const fmtDur=sec=>{if(sec==null||isNaN(sec))return"";sec=Math.max(0,Math.round(sec));const m=Math.floor(sec/60),r=sec%60;return m?`${m}分${String(r).padStart(2,"0")}秒`:`${r}秒`};
 const esc=t=>String(t??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 async function cancelJob(id){
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
@@ -5162,7 +6111,7 @@ function renderQueue(s){
  if(!s.job&&!q.length){panel.style.display="none";return}
  panel.style.display="block";
  let h="";
- if(s.job)h+=`<div class="qitem"><span class="qpos run">${esc(toneText("実行中"))}</span><span class="qprompt">${esc(s.job.prompt||"")}</span><span class="qmeta">${esc(toneText(s.job.stage||""))} ${s.job.percent}%・${s.job.seconds??"?"}${esc(toneText("秒"))}</span><button class="qcancel" onclick="cancelJob('${s.job.id}')">${esc(toneText("🗑 削除"))}</button></div>`;
+ if(s.job)h+=`<div class="qitem"><span class="qpos run">${esc(toneText("実行中"))}</span><span class="qprompt">${esc(s.job.prompt||"")}</span><span class="qmeta">${esc(toneText(s.job.overtime?"仕上げ中（デコード/保存）":(s.job.stage||"")))} ${s.job.percent}%・${s.job.seconds??"?"}${esc(toneText("秒"))}・${esc(toneText("経過"))}${fmtDur(s.job.elapsed||0)}${s.job.estimate?`／${esc(toneText("推定約"))}${fmtDur(s.job.estimate)}`:""}</span><button class="qcancel" onclick="cancelJob('${s.job.id}')">${esc(toneText("🗑 削除"))}</button></div>`;
  q.forEach(it=>{h+=`<div class="qitem"><span class="qpos">${esc(toneText("待ち"))}${it.position}</span><span class="qprompt">${esc(it.prompt||"")}</span><span class="qmeta">${it.seconds??"?"}${esc(toneText("秒"))}・${esc(it.size||"")}</span><button class="qcancel" onclick="cancelJob('${it.id}')">${esc(toneText("取り消し"))}</button></div>`});
  $("queueList").innerHTML=h;
 }
@@ -5179,7 +6128,7 @@ async function pollStatus(){
    document.body.dataset.state="busy";
    b.className="busy";
    $("busyText").textContent=toneText("生成中だにゃん（"+s.sources.join("・")+"）"+(qc?`・キュー待ち${qc}件`:""));
-   $("busySub").textContent=toneText(s.job?`${s.job.stage||""}・経過${Math.floor(s.job.elapsed||0)}秒`:"キューに追加できるにゃん");$("busyPct").textContent=s.job?Math.floor(s.job.percent||0)+"%":"";
+   $("busySub").textContent=toneText(s.job?`${s.job.overtime?"仕上げ中（デコード/保存）・推定超過":(s.job.stage||"")}・経過${fmtDur(s.job.elapsed||0)}${s.job.estimate?`／推定約${fmtDur(s.job.estimate)}`:""}`:"キューに追加できるにゃん");$("busyPct").textContent=s.job?Math.floor(s.job.percent||0)+"%":"";
    document.title=LANG!=="ja"?`🔴 ${toneText("生成中")}${qc?` · ${toneText("キュー")||"queue"} ${qc}`:""} — Tela Generation Console`
     :toneText(`🔴生成中${qc?`・待ち${qc}`:""} Tela Generation Console 🐱`).replace(" 🐱",isMioTheme()?" 🐱":"");setFav("🔴");
    $("go").textContent=toneText("➕ キューに追加する");
@@ -6166,7 +7115,7 @@ function renderMonitor(){
  }
  const latest=myJobIds.find(id=>jobState[id]&&jobState[id].status==="done");
  cap.className="monitor-cap show";
- cap.innerHTML=`${esc(toneText(monitorJobId===latest?"最新完成を表示中だにゃん":"選択したジョブを表示中だにゃん"))} ${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")} <a href="${u}">${esc(toneText(s.out_ext===".png"?"⬇ 画像をダウンロード":"⬇ 動画をダウンロード"))}</a>${monitorNewDone&&monitorJobId!==latest?`<br>🆕 ${esc(toneText("新しい完成があるにゃん（QCは保持中）"))}`:""}${s.saved_path?`<br>💾 ${esc(s.saved_path)}`:""}`;
+ cap.innerHTML=`${esc(toneText(monitorJobId===latest?"最新完成を表示中だにゃん":"選択したジョブを表示中だにゃん"))} ${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")}${s.elapsed?`・${esc(toneText("所要"))}${fmtDur(s.elapsed)}`:""} <a href="${u}">${esc(toneText(s.out_ext===".png"?"⬇ 画像をダウンロード":"⬇ 動画をダウンロード"))}</a>${monitorNewDone&&monitorJobId!==latest?`<br>🆕 ${esc(toneText("新しい完成があるにゃん（QCは保持中）"))}`:""}${s.saved_path?`<br>💾 ${esc(s.saved_path)}`:""}`;
  renderMonitorNav();
  if(s.out_ext!==".png")runQC(false);else renderQC();
  renderExtend();
@@ -6195,7 +7144,7 @@ function jobCard(id,s){
     s.status==="running"?`🔴 ${esc(toneText(s.stage||"生成中"))} ${Math.floor(s.percent||0)}%`:
     s.status==="done"?esc(toneText("✅ 完了")):s.status==="cancelled"?esc(toneText("🚫 取り消し済み")):esc(toneText("❌ エラー"));
   const u="/api/jobs/"+id+"/download?key="+encodeURIComponent($("key").value);
-  return `<div class="jobcard${s.status==="done"?" done":""}${id===monitorJobId?" selected":""}"${s.status==="done"?` onclick="selectMonitor('${id}')" title="${esc(toneText("OUTPUT MONITORに表示するにゃん"))}"`:""}><div>${label} <span class="qmeta">${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")}${s.elapsed?`・${Math.floor(s.elapsed)}${esc(toneText("秒"))}`:""}</span></div>
+  return `<div class="jobcard${s.status==="done"?" done":""}${id===monitorJobId?" selected":""}"${s.status==="done"?` onclick="selectMonitor('${id}')" title="${esc(toneText("OUTPUT MONITORに表示するにゃん"))}"`:""}><div>${label} <span class="qmeta">${s.seconds??"?"}${esc(toneText("秒"))}・${esc(s.size||"")}${s.status==="done"&&s.elapsed?`・${esc(toneText("所要"))}${fmtDur(s.elapsed)}`:s.status==="running"&&s.elapsed!=null?`・${esc(toneText("経過"))}${fmtDur(s.elapsed)}${s.estimate?`／${esc(toneText("推定約"))}${fmtDur(s.estimate)}${s.overtime?`・${esc(toneText("仕上げ中（デコード/保存）"))}`:""}`:""}`:s.elapsed?`・${esc(toneText("所要"))}${fmtDur(s.elapsed)}`:""}</span></div>
    <div class="qprompt" style="white-space:normal">${esc(s.prompt||"")}</div>
    ${s.error?`<div style="color:#ff9d94">${esc(toneText(s.error))}</div>`:""}
    <div class="barwrap"><div class="jbar" style="width:${s.percent||0}%"></div></div>
@@ -6712,6 +7661,336 @@ if($("key").value)projRefresh();
  }
  scheduleBlink(); talkBurst(); scheduleSmile();
 })();
+
+// v66: Anima画像モード
+let animaLoraFiles=[];
+let animaSelId=null,animaHist=[];
+function animaTab(image){
+ document.querySelector("main.grid").style.display=image?"none":"";
+ $("animaPanel").style.display=image?"":"none";
+ $("tabVideo").classList.toggle("on",!image);
+ $("tabImage").classList.toggle("on",image);
+ const sys=$("sysmon");
+ if(image){$("animaSysmonSlot").appendChild(sys);
+  const keyLabel=document.querySelector('label .en')&&
+   [...document.querySelectorAll("label")].find(l=>l.textContent.includes("ACCESS KEY"));
+  if(keyLabel&&!$("animaKeySlot").contains(keyLabel)){
+   $("animaKeySlot").appendChild(keyLabel);$("animaKeySlot").appendChild($("key"));}
+  animaRefreshStatus();animaLoadHistory();
+ }else{
+  const stack=document.querySelector("main.grid .colstack");
+  if(stack)stack.appendChild(sys);
+  const out=document.querySelector("main.grid .panel.output");
+  const keyLabel=[...document.querySelectorAll("label")].find(l=>l.textContent.includes("ACCESS KEY"));
+  if(out&&keyLabel){out.insertBefore($("key"),out.querySelector(".monitor"));
+   out.insertBefore(keyLabel,$("key"));}
+ }
+}
+function animaSetState(kind,text,sub,pct){
+ const st=$("animaState");st.className="anima-state"+(kind?" "+kind:"");
+ $("animaStateText").textContent=text;
+ $("animaStateSub").textContent=sub||"";
+ $("animaPct").textContent=pct==null?"":Math.floor(pct)+"%";
+ $("animaBarWrap").style.display=pct==null?"none":"";
+ if(pct!=null)$("animaBar").style.width=Math.min(100,pct)+"%";
+}
+function animaShowJob(j){
+ if(!j||j.status!=="done")return;
+ animaSelId=j.id;
+ const u=`/api/anima/jobs/${j.id}/image?key=`+encodeURIComponent($("key").value);
+ $("animaImg").src=u;$("animaImg").style.display="";
+ $("animaPlaceholder").style.display="none";
+ $("animaMonitorBody").classList.add("has-media");
+ const cap=$("animaCap");cap.className="monitor-cap show";
+ const pm=j.params||{};
+ cap.innerHTML=`${esc(pm.model||"")}・${pm.width||"?"}×${pm.height||"?"}・seed ${pm.seed??"?"}${j.elapsed?`・所要${fmtDur(j.elapsed)}`:""} <a href="${u}" download="tela_anima_${j.id.slice(0,8)}.png">⬇ 画像をダウンロード</a>${j.saved_path?`<br>💾 ${esc(j.saved_path)}`:""}`;
+ const idx=animaHist.findIndex(x=>x.id===j.id);
+ const nav=$("animaMonitorNav");nav.className="monitor-nav show";
+ nav.innerHTML=`<button type="button" ${idx>=animaHist.length-1?"disabled":""} onclick="animaNav(1)">◀ 前</button>
+  <span class="mnav-count">${idx+1} / ${animaHist.length}</span>
+  <button type="button" ${idx<=0?"disabled":""} onclick="animaNav(-1)">次 ▶</button>
+  <button type="button" class="mnav-new" onclick="animaNav(0)">最新</button>`;
+ document.querySelectorAll(".ahist").forEach(el=>
+  el.classList.toggle("selected",el.dataset.id===j.id));
+}
+function animaNav(d){
+ const done=animaHist.filter(j=>j.status==="done");
+ if(!done.length)return;
+ if(d===0){animaShowJob(done[0]);return;}
+ const idx=done.findIndex(j=>j.id===animaSelId);
+ const n=done[Math.max(0,Math.min(done.length-1,idx+d))];
+ if(n)animaShowJob(n);
+}
+async function animaLoadHistory(){
+ const list=$("animaHistoryList");
+ if(!$("key").value){list.innerHTML='<div class="note">実行キーを入れると履歴を読み込むにゃん</div>';return;}
+ try{
+  const r=await fetch("/api/anima/jobs?key="+encodeURIComponent($("key").value));
+  const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
+  animaHist=j.jobs||[];
+  if(!animaHist.length){list.innerHTML='<div class="note">まだ生成履歴が無い・生成するとここに残るにゃん</div>';return;}
+  list.innerHTML=animaHist.map(x=>{
+   const pm=x.params||{};
+   const when=x.created?new Date(x.created*1000).toLocaleString("ja-JP",{month:"numeric",day:"numeric",hour:"2-digit",minute:"2-digit"}):"";
+   const thumb=x.status==="done"
+    ?`<img src="/api/anima/jobs/${x.id}/image?key=${encodeURIComponent($("key").value)}" alt="">`
+    :'<img alt="">';
+   return `<div class="ahist${x.id===animaSelId?" selected":""}" data-id="${x.id}" onclick="animaHistClick('${x.id}')">${thumb}
+    <div class="ameta"><b>${esc(pm.model||"")}・${pm.width||"?"}×${pm.height||"?"}・seed ${pm.seed??"?"}</b>
+    ${x.status==="done"&&x.elapsed?`・所要${fmtDur(x.elapsed)}`:x.status==="error"?"・失敗":"・"+esc(x.stage||x.status)}
+    ${when?`・${when}`:""}<div class="aprompt">${esc(pm.prompt||"")}</div></div></div>`;
+  }).join("");
+  if(!animaSelId){const first=animaHist.find(x=>x.status==="done");
+   if(first)animaShowJob(first);}
+ }catch(e){list.innerHTML='<div class="note">履歴取得に失敗したにゃん: '+esc(e.message)+'</div>';}
+}
+function animaHistClick(id){
+ const j=animaHist.find(x=>x.id===id);
+ if(j&&j.status==="done")animaShowJob(j);
+}
+$("tabVideo").onclick=()=>animaTab(false);
+$("tabImage").onclick=()=>animaTab(true);
+async function animaRefreshStatus(){
+ try{
+  const s=await (await fetch("/api/anima/status")).json();
+  const miss=Object.entries(s.files).filter(([k,v])=>k!=="merged"&&!v.found)
+   .map(([k,v])=>`${v.subdir}/${v.name}`);
+  let t=s.ready?"✅ 生成できます／":(s.comfy_ok?`ComfyUI接続OK（${s.comfy_url}）`:
+   `⚠ ComfyUI（${s.comfy_url}）に接続できないにゃん。かんたんセットアップかComfyUI起動をしてにゃん`);
+  if(miss.length)t+=`／⚠ モデル未配置: ${miss.join(", ")} を models 配下へ置いてにゃん（入手先 ${s.hf_url}）`;
+  else t+="／モデル配置OK";
+  t+=s.merged_ready?"／中間マージ単一ファイルあり":"／中間マージ単一ファイルなし";
+  $("animaStatus").textContent=t;
+  if(typeof animaSetupShow==="function"){animaSetupShow(s.setup);
+   if(s.setup&&s.setup.running&&!animaSetupTimer)
+    animaSetupTimer=setInterval(animaSetupPoll,1500);}
+  if(typeof animaDlShow==="function"){animaDlShow(s.download);
+   if(s.download&&s.download.running&&!animaDlTimer)
+    animaDlTimer=setInterval(animaDlPoll,1500);}
+ }catch(e){$("animaStatus").textContent="状態取得に失敗したにゃん: "+e;}
+}
+let animaDlTimer=null;
+function animaDlShow(d){
+ if(!d)return;
+ const el=$("animaDlStatus");
+ if(d.running){
+  const pct=d.total_bytes?Math.floor((d.done_bytes+d.file_done)*100/d.total_bytes):0;
+  el.textContent=`DL中だにゃん… ${d.file||""} ${pct}%`+
+   (d.speed_bps?`（${(d.speed_bps/1e6).toFixed(1)}MB/s）`:"");
+ }else if(d.finished==="done"){
+  el.textContent="モデル一式DL完了したにゃん🐱"+
+   (d.skipped&&d.skipped.length?`（配置済みスキップ: ${d.skipped.join(", ")}）`:"");
+ }else if(d.finished==="error"){
+  el.textContent="DL失敗: "+d.error;
+ }
+}
+async function animaDlPoll(){
+ try{
+  const s=await (await fetch("/api/anima/status")).json();
+  animaDlShow(s.download);
+  if(s.download&&s.download.running)return;
+ }catch(e){/* 次回ポーリングで回復 */}
+ clearInterval(animaDlTimer); animaDlTimer=null;
+ $("animaDl").disabled=!$("animaDlConsent").checked;
+ animaRefreshStatus();
+}
+$("animaDlConsent").onchange=()=>{
+ $("animaDl").disabled=!$("animaDlConsent").checked;};
+$("animaDl").onclick=async()=>{
+ if(!$("animaDlConsent").checked){
+  $("animaDlStatus").textContent="ライセンスへの同意チェックが要るにゃん";return;}
+ $("animaDl").disabled=true;
+ $("animaDlStatus").textContent="DLを開始するにゃん…";
+ try{
+  const r=await fetch("/api/anima/download",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,consent:true})});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||r.status);
+  animaDlShow(j.download);
+  if(!animaDlTimer)animaDlTimer=setInterval(animaDlPoll,1500);
+ }catch(e){
+  $("animaDl").disabled=!$("animaDlConsent").checked;
+  $("animaDlStatus").textContent="DL開始失敗: "+e.message;
+ }
+};
+let animaSetupTimer=null;
+function animaSetupShow(d){
+ if(!d)return;
+ const el=$("animaSetupStatus");
+ if(d.running){
+  el.textContent=`セットアップ中だにゃん… ${d.stage||""} ${d.pct||0}%`+
+   (d.speed_bps?`（${(d.speed_bps/1e6).toFixed(1)}MB/s）`:"")+
+   (d.message?`／${d.message}`:"");
+ }else if(d.finished==="done"){
+  el.textContent="✅ セットアップ完了、生成できます🐱"+
+   (d.skipped_comfy?"（既存ComfyUIを使用）":"");
+ }else if(d.finished==="error"){
+  el.textContent="セットアップ失敗: "+d.error+"（もう一度ボタンで再試行できるにゃん）";
+ }
+}
+async function animaSetupPoll(){
+ try{
+  const s=await (await fetch("/api/anima/status")).json();
+  animaSetupShow(s.setup); animaDlShow(s.download);
+  if(s.setup&&s.setup.running)return;
+ }catch(e){/* 次回ポーリングで回復 */}
+ clearInterval(animaSetupTimer); animaSetupTimer=null;
+ $("animaSetup").disabled=!$("animaSetupConsent").checked;
+ animaRefreshStatus();
+}
+$("animaSetupConsent").onchange=()=>{
+ $("animaSetup").disabled=!$("animaSetupConsent").checked;};
+$("animaSetup").onclick=async()=>{
+ if(!$("animaSetupConsent").checked){
+  $("animaSetupStatus").textContent="ライセンスへの同意チェックが要るにゃん";return;}
+ $("animaSetup").disabled=true;
+ $("animaSetupStatus").textContent="セットアップを開始するにゃん…";
+ try{
+  const r=await fetch("/api/anima/setup",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,consent:true})});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||r.status);
+  animaSetupShow(j.setup);
+  if(!animaSetupTimer)animaSetupTimer=setInterval(animaSetupPoll,1500);
+ }catch(e){
+  $("animaSetup").disabled=!$("animaSetupConsent").checked;
+  $("animaSetupStatus").textContent="セットアップ開始失敗: "+e.message;
+ }
+};
+
+$("animaModel").onchange=()=>{
+ const p={turbo:[10,1],aesthetic:[30,4],mid:[16,2]}[$("animaModel").value];
+ if(p){$("animaSteps").value=p[0];$("animaCfg").value=p[1];}
+};
+$("animaSize").onchange=()=>{
+ $("animaCustomSize").style.display=$("animaSize").value==="custom"?"":"none";
+};
+$("animaExpand").onclick=async()=>{
+ const idea=$("animaIdea").value.trim();
+ if(!idea){$("animaExpandStatus").textContent="日本語の説明を入れてにゃん";return;}
+ $("animaExpandStatus").textContent="Ollamaが変換中だにゃん…";
+ animaSetState("converting","プロンプト変換中","Ollamaが日本語説明を変換してるにゃん",40);
+ try{
+  const r=await fetch("/api/anima/expand",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,idea,
+    safety:$("animaSafety").value,model:$("model").value})});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||r.status);
+  $("animaPrompt").value=j.prompt;
+  $("animaExpandStatus").textContent=`変換したにゃん（${j.elapsed}秒・${j.model}）`;
+  animaSetState("","変換できた","プロンプトを確認して生成するにゃん",null);
+ }catch(e){$("animaExpandStatus").textContent="変換失敗: "+e.message;
+  animaSetState("","変換失敗",e.message,null);}
+};
+async function animaLoadLoras(){
+ try{
+  const r=await fetch("/api/lora-presets?key="+encodeURIComponent($("key").value));
+  const j=await r.json(); animaLoraFiles=j.files||[];
+ }catch(e){animaLoraFiles=[];}
+}
+$("animaLoraRefresh").onclick=animaLoadLoras;
+$("animaLoraAdd").onclick=async()=>{
+ if(!animaLoraFiles.length)await animaLoadLoras();
+ const row=document.createElement("div"); row.className="lorarow";
+ const opts=animaLoraFiles.map(f=>
+  `<option value="${esc(f.name)}">${esc(f.name)}</option>`).join("");
+ row.innerHTML=`<select class="al-file">${opts||'<option value="">LoRAが無い（実行キー確認）</option>'}</select>
+  <input class="al-str" type="range" min="-2" max="2" step="0.05" value="0.8">
+  <span class="loraval">0.80</span>
+  <button type="button" class="lorabtn al-del">削除</button>`;
+ row.querySelector(".al-str").oninput=e=>{
+  row.querySelector(".loraval").textContent=Number(e.target.value).toFixed(2);};
+ row.querySelector(".al-del").onclick=()=>row.remove();
+ $("animaLoraRows").appendChild(row);
+};
+$("animaMerge").onclick=async()=>{
+ $("animaJobStatus").textContent="中間マージ単一ファイルを作成中だにゃん…";
+ try{
+  const r=await fetch("/api/anima/merge",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value})});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||r.status);
+  $("animaJobStatus").textContent="作成したにゃん: "+j.path;
+  animaRefreshStatus();
+ }catch(e){$("animaJobStatus").textContent="作成失敗: "+e.message;}
+};
+let animaRefData="";
+const animaRefSet=f=>{
+ if(!f)return;
+ if(!/^image\/(png|jpeg|webp)$/.test(f.type)){$("animaJobStatus").textContent="参照画像はPNG/JPEG/WebPにしてにゃん";return;}
+ const rd=new FileReader();
+ rd.onload=()=>{animaRefData=rd.result;$("animaRefImg").src=animaRefData;
+  $("animaRefImg").style.display="block";$("animaRefClear").style.display="";
+  $("animaJobStatus").textContent="参照画像をセットしたにゃん（img2img）";};
+ rd.readAsDataURL(f);
+};
+$("animaRefDrop").onclick=()=>$("animaRefFile").click();
+$("animaRefFile").onchange=e=>animaRefSet(e.target.files[0]);
+$("animaRefDrop").ondragover=e=>{e.preventDefault();};
+$("animaRefDrop").ondrop=e=>{e.preventDefault();animaRefSet(e.dataTransfer.files[0]);};
+$("animaRefClear").onclick=()=>{animaRefData="";$("animaRefImg").style.display="none";
+ $("animaRefClear").style.display="none";$("animaRefFile").value="";
+ $("animaJobStatus").textContent="参照画像を外したにゃん（通常生成）";};
+$("animaDenoise").oninput=e=>{$("animaDenoiseVal").textContent=Number(e.target.value).toFixed(2);};
+$("animaGo").onclick=async()=>{
+ const prompt=$("animaPrompt").value.trim();
+ if(!prompt){$("animaJobStatus").textContent="プロンプトを入れてにゃん（変換ボタンでもOK）";return;}
+ let w,h;
+ if($("animaSize").value==="custom"){w=+$("animaW").value;h=+$("animaH").value;}
+ else{[w,h]=$("animaSize").value.split("x").map(Number);}
+ const loras=[...document.querySelectorAll("#animaLoraRows .lorarow")]
+  .map(r=>({file:r.querySelector(".al-file").value,
+            strength:Number(r.querySelector(".al-str").value),enabled:true}))
+  .filter(e=>e.file);
+ $("animaGo").disabled=true;
+ $("animaJobStatus").textContent="生成を開始するにゃん…";
+ animaSetState("busy","生成中","ComfyUIへ投入してるにゃん",3);
+ try{
+  const r=await fetch("/api/anima/generate",{method:"POST",
+   headers:{"Content-Type":"application/json"},
+   body:JSON.stringify({key:$("key").value,prompt,
+    negative:$("animaNegative").value,model:$("animaModel").value,
+    width:w,height:h,steps:+$("animaSteps").value,cfg:+$("animaCfg").value,
+    seed:+$("animaSeed").value,loras,save_dir:$("saveDir").value.trim(),
+    ref_image:animaRefData,denoise:+$("animaDenoise").value})});
+  const j=await r.json();
+  if(!r.ok)throw new Error(j.error||r.status);
+  const id=j.id,t0=Date.now();
+  const timer=setInterval(async()=>{
+   try{
+    const s=await (await fetch(`/api/anima/jobs/${id}?key=`+
+     encodeURIComponent($("key").value))).json();
+    const sec=Math.round((Date.now()-t0)/1000);
+    if(s.status==="done"){
+     clearInterval(timer); $("animaGo").disabled=false;
+     animaSetState("","完成した",`所要${fmtDur(s.elapsed)}・seed ${s.params.seed}`,100);
+     $("animaJobStatus").textContent="完成したにゃん🐱";
+     animaHist=[s,...animaHist.filter(x=>x.id!==s.id)];
+     animaShowJob(s);animaLoadHistory();
+    }else if(s.status==="error"){
+     clearInterval(timer); $("animaGo").disabled=false;
+     animaSetState("","生成失敗",s.error||"",null);
+     $("animaJobStatus").textContent="生成失敗: "+s.error;
+     animaLoadHistory();
+    }else{
+     animaSetState("busy",s.overtime?"仕上げ中（デコード/保存）":(s.stage||"生成中"),
+      `経過${fmtDur(s.elapsed||sec)}／推定約${fmtDur(s.estimate||0)}${s.overtime?"・推定超過":""}`,
+      s.percent??3);
+     $("animaJobStatus").textContent=`生成中だにゃん… ${sec}秒経過`;
+    }
+   }catch(e){/* 一時的な取得失敗は次回ポーリングで回復 */}
+  },2000);
+ }catch(e){
+  $("animaGo").disabled=false;
+  animaSetState("","生成失敗",e.message,null);
+  $("animaJobStatus").textContent="生成失敗: "+e.message;
+ }
+};
+$("key").addEventListener("change",()=>{if($("animaPanel").style.display!=="none")animaLoadHistory();});
 </script></body></html>"""
 
 class H(BaseHTTPRequestHandler):
@@ -6765,6 +8044,35 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Content-Length", str(len(b))); self.end_headers(); self.wfile.write(b); return
         if u.path == "/health":
             self.send_json({"ok": True, "app": APP_ID, "port": ACTUAL_PORT, "mock": MOCK, "running": running["id"], "boot_id": BOOT_ID}); return
+        if u.path == "/api/anima/status":
+            self.send_json(anima_status()); return
+        if u.path == "/api/anima/jobs":
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            with _anima_lock:
+                items = sorted(_anima_jobs.values(),
+                               key=lambda j: j.get("created") or 0,
+                               reverse=True)[:60]
+            self.send_json({"jobs": [anima_job_view(j) for j in items]})
+            return
+        m_an = re.match(r"^/api/anima/jobs/([a-f0-9]{32})(/image)?$", u.path)
+        if m_an:
+            key = parse_qs(u.query).get("key", [""])[0]
+            if not hmac.compare_digest(key, KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            job = _anima_jobs.get(m_an.group(1))
+            if not job:
+                self.send_json({"error": "画像ジョブが無い"}, 404); return
+            if m_an.group(2):
+                f = Path(job.get("out_path") or "")
+                if job.get("status") != "done" or not f.is_file():
+                    self.send_json({"error": "画像がまだ無い"}, 404); return
+                data = f.read_bytes(); self.send_response(200)
+                self.send_header("Content-Type", "image/png")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers(); self.wfile.write(data); return
+            self.send_json(anima_job_view(job)); return
         if u.path == "/api/status":
             self.send_json(busy_status()); return
         if u.path == "/api/lora-presets":
@@ -6921,16 +8229,19 @@ class H(BaseHTTPRequestHandler):
                  "extend_from","chain_id","chain_index","seam_qc",
                  "concat_segments","extend_info","identity_chain","external_source")}
             out["prompt"] = (job.get("prompt") or "")[:120]
+            out.setdefault("estimate", estimate_seconds(job) if job.get("frames") else None)
+            out.setdefault("overtime", False)
             with lock:
                 out["position"] = (queue_ids.index(job["id"]) + 1
                                    if job["id"] in queue_ids else None)
                 out["queue_count"] = len(queue_ids)
             if job["status"] == "running" and job.get("started") and job.get("mode") != "upscale":
-                el = time.time() - job["started"]
-                est = 60 + job.get("frames", 124) * 0.65
-                out["percent"] = max(out["percent"] or 0, min(95, el / est * 100))
-                out["elapsed"] = round(el, 1)
-                if out["stage"] in ("開始待ち", None):
+                pct, el, est, overtime = progress_view(job)
+                out["percent"] = pct; out["elapsed"] = el
+                out["estimate"] = est; out["overtime"] = overtime
+                if overtime:
+                    out["stage"] = "仕上げ中（デコード/保存）"
+                elif out["stage"] in ("開始待ち", None):
                     out["stage"] = ("プロンプト解析中" if out["percent"] < 15 else
                                     "モデル読込中" if out["percent"] < 40 else
                                     "生成中" if out["percent"] < 88 else "デコード中")
@@ -7035,6 +8346,123 @@ class H(BaseHTTPRequestHandler):
             self.send_json({"ok": True, "started": started,
                             **model_files_status()}); return
         path = urlparse(self.path).path
+        if path in ("/api/anima/expand", "/api/anima/generate", "/api/anima/merge",
+                    "/api/anima/download", "/api/anima/setup"):
+            length = int(self.headers.get("Content-Length", 0))
+            try:
+                body = json.loads(self.rfile.read(length) or b"{}")
+            except Exception:
+                self.send_json({"error": "JSONが壊れてるにゃん"}, 400); return
+            if not hmac.compare_digest(str(body.get("key", "")), KEY):
+                self.send_json({"error": "実行キーが違うにゃん"}, 403); return
+            if path == "/api/anima/download":
+                if body.get("consent") is not True:
+                    self.send_json({"error": "ライセンスへの同意チェックが要るにゃん。"
+                                    "Animaモデルは非商用ライセンス、生成画像は商用利用可。"
+                                    "公式 https://huggingface.co/circlestone-labs/Anima"},
+                                   400); return
+                started = start_anima_download()
+                self.send_json({"ok": True, "started": started,
+                                "download": anima_download_status()}); return
+            if path == "/api/anima/setup":
+                if body.get("consent") is not True:
+                    self.send_json({"error": "ライセンスへの同意チェックが要るにゃん。"
+                                    "ComfyUIはGPLv3（公式 https://github.com/Comfy-Org/ComfyUI ）、"
+                                    "Animaモデルは非商用ライセンス・生成画像は商用利用可"
+                                    "（公式 https://huggingface.co/circlestone-labs/Anima ）"},
+                                   400); return
+                started = start_anima_setup()
+                self.send_json({"ok": True, "started": started,
+                                "setup": anima_setup_status()}); return
+            if path == "/api/anima/merge":
+                try:
+                    dest = anima_make_merged()
+                except Exception as e:
+                    self.send_json({"error": str(e)}, 502); return
+                self.send_json({"ok": True, "path": dest}); return
+            if path == "/api/anima/expand":
+                idea = str(body.get("idea", "")).strip()
+                if not idea or len(idea) > 4000:
+                    self.send_json({"error": "日本語の説明を4000字以内で入れてにゃん"}, 400); return
+                safety = body.get("safety") if body.get("safety") in \
+                    ("safe", "sensitive", "nsfw") else "safe"
+                model = str(body.get("model") or OLLAMA_DEFAULT_MODEL)
+                try:
+                    prompt, elapsed = anima_expand(idea, safety, model)
+                except Exception as e:
+                    self.send_json({"error": str(e)}, 502); return
+                self.send_json({"prompt": prompt, "model": model,
+                                "elapsed": elapsed, "safety": safety}); return
+            # /api/anima/generate
+            prompt = str(body.get("prompt", "")).strip()
+            if not prompt or len(prompt) > 4000:
+                self.send_json({"error": "プロンプトを4000字以内で入れてにゃん"}, 400); return
+            model_kind = body.get("model") if body.get("model") in \
+                ("turbo", "aesthetic", "mid") else "turbo"
+            need = ["clip", "vae"] + (["turbo", "aesthetic"]
+                                      if model_kind == "mid"
+                                      and not anima_file_path("merged")
+                                      else [model_kind if model_kind != "mid"
+                                            else "merged"])
+            missing = [f"{ANIMA_FILES[k][0]}/{ANIMA_FILES[k][1]}"
+                       for k in need if not anima_file_path(k)]
+            if missing and not MOCK:
+                self.send_json({"error": "モデル未配置にゃん: " +
+                                ", ".join(missing) +
+                                " をComfyUI models配下へ置いてにゃん（入手先 "
+                                "https://huggingface.co/circlestone-labs/Anima ）"},
+                               400); return
+            def _num(v, lo, hi, default):
+                try:
+                    return max(lo, min(hi, type(default)(v)))
+                except (TypeError, ValueError):
+                    return default
+            dsteps, dcfg = ANIMA_PRESETS[model_kind]
+            seed = _num(body.get("seed"), -1, 2**31 - 1, -1)
+            if seed < 0:
+                seed = secrets.randbelow(2**31)
+            try:
+                save_dir = validate_save_dir(body.get("save_dir", ""))
+            except ValueError as e:
+                self.send_json({"error": str(e)}, 400); return
+            params = {"model": model_kind, "prompt": prompt,
+                      "negative": str(body.get("negative", ""))[:2000],
+                      "width": _num(body.get("width"), 256, 2048, 1216) // 8 * 8,
+                      "height": _num(body.get("height"), 256, 2048, 832) // 8 * 8,
+                      "steps": _num(body.get("steps"), 1, 60, dsteps),
+                      "cfg": _num(body.get("cfg"), 0.0, 12.0, dcfg),
+                      "seed": seed,
+                      "denoise": _num(body.get("denoise"), 0.3, 0.9, 0.55),
+                      "ref_path": None,
+                      "loras": clean_lora_entries(body.get("loras"))}
+            ref_raw = str(body.get("ref_image", "") or "")
+            if ref_raw:
+                import base64 as _b64
+                if "," in ref_raw and ref_raw.startswith("data:"):
+                    ref_raw = ref_raw.split(",", 1)[1]
+                if len(ref_raw) > 28_000_000:
+                    self.send_json({"error": "参照画像が大きすぎるにゃん（約20MBまで）"}, 400); return
+                try:
+                    ref_bytes = _b64.b64decode(ref_raw, validate=True)
+                except Exception:
+                    self.send_json({"error": "参照画像の形式が読めないにゃん"}, 400); return
+                if not (ref_bytes[:8] == b"\x89PNG\r\n\x1a\n"
+                        or ref_bytes[:3] == b"\xff\xd8\xff"
+                        or ref_bytes[:4] == b"RIFF"):
+                    self.send_json({"error": "参照画像はPNG/JPEG/WebPにしてにゃん"}, 400); return
+                ref_file = ANIMA_DIR / f"ref_{uuid.uuid4().hex}.png"
+                ref_file.write_bytes(ref_bytes)
+                params["ref_path"] = str(ref_file)
+            job = {"id": uuid.uuid4().hex, "status": "queued",
+                   "params": params, "save_dir": save_dir, "log": [],
+                   "error": None, "elapsed": None, "saved_path": None,
+                   "created": time.time(), "stage": "待機中"}
+            with _anima_lock:
+                _anima_jobs[job["id"]] = job
+            threading.Thread(target=anima_run_job, args=(job,),
+                             daemon=True).start()
+            self.send_json({"ok": True, "id": job["id"], "params": params})
+            return
         if path == "/api/lora-presets":
             length = int(self.headers.get("Content-Length", 0))
             try:

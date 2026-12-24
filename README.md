@@ -1004,3 +1004,74 @@ ComfyUI does not need to be installed — you only need the model files
   console downloads no executable code and fetches only model
   weights, on button press, with SHA256 verification.
   No code changes.
+
+## v65〜v69 動画も画像も：画像生成モード追加 (2026-12-24)
+
+- **v65**: 完了後も所要時間を表示（ジョブカード・OUTPUT MONITOR・
+  `meta.json`）。進捗推定を実測アンカーに変更し、95%固定表示を廃止。
+  推定超過時は「仕上げ中」として経過／推定を併記します。
+- **v66**: 画像生成モードを追加。日本語の説明をOllamaで英訳し
+  Danbooruタグ＋英文プロンプトへ変換（安全タグ
+  safe / sensitive / nsfw 選択可、変換結果は編集可）。
+  モデルは Turbo（10ステップ・CFG 1）／Aesthetic（30ステップ・
+  CFG 4）／中間マージ（16ステップ・CFG 2）。サイズプリセット＋
+  自由指定、ステップ・CFG・シード、LoRA複数（強度付き）。
+  生成はComfyUI API経由。モデル一式DLボタン付き（同意チェック後、
+  公式配布元から直接取得しSHA256検証、配置済みはスキップ）。
+- **v67**: かんたんセットアップ。ComfyUIやモデルを持っていなくても、
+  同意チェック＋ボタン1つで公式配布元から取得して生成できる
+  状態まで用意します。既存ComfyUIが応答すればそれを使い、
+  無ければ公式ComfyUI Windowsポータブル版（NVIDIA、v0.50.0固定、
+  SHA256検証）をTelaフォルダ配下へDL・展開・起動し、続けて
+  モデル一式を配置します。進捗表示・再試行・空き容量チェック付き。
+- **v68**: 参照画像（img2img）に対応。ドラッグ＆ドロップ／選択、
+  プレビュー、参照の強さスライダー（denoise 0.3〜0.9）。
+- **v69**: 画像モードUIを動画モードと統一（横展開3カラム、
+  システムモニター・出力モニター・進捗表示の配置と見た目、
+  全テーマでボタンと文字が見える色、サムネイル付き生成履歴）。
+- 画像生成モデルには Anima（CircleStone Labs＋Comfy Org）を使用
+  します。モデルは非商用ライセンスで、生成画像は商用利用可。
+  ComfyUIはGPLv3です。どちらもTelaには同梱・再配布せず、
+  利用者操作で公式配布元から直接取得します。
+  入手先: https://huggingface.co/circlestone-labs/Anima
+- 既定バインドアドレスを `127.0.0.1` に変更しました
+  （環境変数 `TELA_UI_BIND` で変更可）。
+
+### English
+
+- **v65**: Elapsed time stays visible after completion (job card,
+  OUTPUT MONITOR, `meta.json`). Progress estimation now uses
+  measured anchors; the fixed 95% display is gone. When the estimate
+  is exceeded, the UI shows a finishing state with elapsed/estimate.
+- **v66**: Image generation mode. A Japanese idea is translated by
+  Ollama into Danbooru tags plus an English prompt (safety tag:
+  safe / sensitive / nsfw; result stays editable). Models: Turbo
+  (10 steps, CFG 1) / Aesthetic (30 steps, CFG 4) / Mid merge
+  (16 steps, CFG 2). Size presets plus custom size, steps / CFG /
+  seed, multiple LoRAs with strengths. Generation runs through the
+  ComfyUI API. A one-click model download button fetches the model
+  set from the official source after a consent checkbox, with
+  SHA256 verification; existing files are skipped.
+- **v67**: Easy setup. Even without ComfyUI or the models installed,
+  one button (after a consent checkbox) fetches everything from the
+  official sources and leaves the app ready to generate. A running
+  ComfyUI is reused; otherwise the official ComfyUI Windows
+  portable build (NVIDIA, pinned v0.50.0, SHA256-verified) is
+  downloaded under the Tela folder, extracted, launched, and the
+  model set is installed. Progress, retry, and a free-space check
+  are included.
+- **v68**: Reference image (img2img) support: drag & drop / file
+  picker, preview, and a reference-strength slider
+  (denoise 0.3-0.9).
+- **v69**: Image-mode UI aligned with video mode (three-column
+  flow, system monitor / output monitor / progress placement and
+  styling, readable button colors in every theme, thumbnail
+  generation history).
+- Image generation uses Anima (CircleStone Labs + Comfy Org).
+  The model is under a non-commercial license; outputs may be used
+  commercially. ComfyUI is GPLv3. Neither is bundled or
+  redistributed with Tela; both are fetched directly from their
+  official sources by user action.
+  Source: https://huggingface.co/circlestone-labs/Anima
+- The default bind address is now `127.0.0.1`
+  (override with the `TELA_UI_BIND` environment variable).
