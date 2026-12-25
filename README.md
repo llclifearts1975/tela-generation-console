@@ -1075,3 +1075,32 @@ ComfyUI does not need to be installed — you only need the model files
   Source: https://huggingface.co/circlestone-labs/Anima
 - The default bind address is now `127.0.0.1`
   (override with the `TELA_UI_BIND` environment variable).
+
+## v70 激しい動き補正（Smooth-Derope） (2026-12-25)
+
+- **v70**: 動画モードに「激しい動き補正（Smooth-Derope）」
+  チェックボックスを追加（既定OFF、設定は保持されます）。
+  ONにすると生成後に2倍スロー化→3ステップ・denoise 0.35で
+  再描画→元の速さへ復元し、回転など激しい動きで輪郭が
+  溶ける崩れを抑えます。時間は約2倍かかります。補正前の
+  動画は `output_derope_before.mp4` として残ります。
+  15秒などフレーム数が量子化条件に合わない場合も、末尾
+  パディングで補正が失敗しないよう修正済みです。
+- ジョブカードのログ欄が、2秒ごとの再描画で勝手に畳まれる
+  不具合を修正しました。開いたログは自分で閉じるまで
+  開いたままになります。
+
+### English
+
+- **v70**: Added a "Smooth-Derope" checkbox to video mode
+  (off by default, setting is remembered). When on, the result
+  is slowed to half speed, redrawn in 3 steps at denoise 0.35,
+  then restored to the original speed, reducing outline melting
+  in fast motion such as spins. It roughly doubles the time.
+  The pre-correction video is kept as
+  `output_derope_before.mp4`. End padding keeps the correction
+  working at lengths such as 15 seconds where the frame count
+  does not meet the quantization condition.
+- Fixed job-card log panels collapsing on their own during the
+  2-second refresh; an opened log now stays open until you
+  close it.

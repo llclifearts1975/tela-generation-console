@@ -425,7 +425,7 @@ def _save_meta(job):
                  "storyboard", "ollama_model", "vram_budget", "dialogue", "gpu_device",
                  "qc_feedback", "extend_from", "chain_id", "chain_index",
                  "seam_qc", "concat_segments", "extend_info", "identity_chain",
-                 "loras", "lora_preset",
+                 "loras", "lora_preset", "smooth_derope", "derope_info",
                  "external_source", "elapsed", "started")}
         (d / "meta.json").write_text(json.dumps(meta, ensure_ascii=False),
                                      encoding="utf-8")
@@ -2940,6 +2940,108 @@ def run_upscale(job, jdir):
         job["seconds"] = round(info["duration"], 2)
     return out
 
+
+def run_smooth_derope(job, jdir, out, prompt_file, env):
+    """v70 Smooth-Derope: 2倍スロー→H3低ステップ再描画→元の速さへ復元。
+    激しい動きで線が溶ける崩れ対策。失敗時は元動画を残してログに明記。"""
+    t0 = time.time()
+    before = jdir / "output_derope_before.mp4"
+    slow = jdir / "derope_slow.mp4"
+    redraw = jdir / "derope_redraw.mp4"
+    final = jdir / "output_derope.mp4"
+    try:
+        shutil.copyfile(out, before)
+        info = _probe(before)
+        frames = int(job.get("frames") or 0)
+        if not frames and info.get("duration"):
+            frames = int(round(info["duration"] * 24))
+        if not frames:
+            raise RuntimeError("フレーム数が分からない")
+        target = ((frames * 2 - 5 + 16) // 17) * 17 + 5
+        pad = max(0, target - frames * 2)
+        job["stage"] = "Smooth-Derope: 2倍スロー化中"; job["percent"] = 92
+        _status_cache["at"] = 0
+        r = subprocess.run(
+            [FFMPEG, "-y", "-i", str(before), "-vf",
+             "minterpolate=fps=48:mi_mode=mci:mc_mode=aobmc:me_mode=bidir:vsbmc=1,"
+             f"setpts=2*PTS,fps=24,tpad=stop_mode=clone:stop_duration={pad / 24:.4f}",
+             "-an", "-pix_fmt", "yuv420p", "-c:v", "libx264", "-crf", "16",
+             "-preset", "veryfast", str(slow)],
+            capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0 or not slow.exists() or not slow.stat().st_size:
+            raise RuntimeError("2倍スロー化に失敗: " + (r.stderr or "")[-300:])
+        job["log"].append(
+            f"Smooth-Derope: 2倍スロー化完了（{frames}→{frames*2}フレーム想定）")
+        job["stage"] = "Smooth-Derope: 3ステップ再描画中"; job["percent"] = 94
+        _status_cache["at"] = 0
+        cmd = [TELA_EXE, "render",
+               "--checkpoint", "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+               "--quant", "dit=int8", "--quant", "vae-video-dec=fp16",
+               "--lora", "minimax_h3_fl2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors:1.0:fold",
+               "--sampler", "euler", "--cfg", "1.0", "--shift", "6/3",
+               "--steps", "3", "--canvas", str(slow), "--denoise", "0.35"]
+        for ref in job.get("refs", []):
+            cmd += ["--ref", ref + ":max"]
+        if job.get("refs"):
+            cmd += ["--ref-tokens", "full"]
+        cmd += ["--size", job["size"], "--frames", str(target),
+                "--seed", str(job["seed"]), "--audio", "none",
+                "--vram-budget", "8gb", "--preview", "off", "--offline",
+                "--prompt", "@" + str(prompt_file), "-o", str(redraw)]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, env=env,
+                                cwd=str(jdir))
+        running_procs[job["id"]] = proc
+        buf = b""
+        while True:
+            if _job_deleted(job):
+                _kill_proc_tree(proc)
+                raise RuntimeError("削除されたジョブ")
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            buf += chunk
+            parts = re.split(rb"[\r\n]+", buf); buf = parts.pop()
+            for part in parts:
+                line = part.decode("utf-8", "replace").strip()
+                if line:
+                    job["log"] = (job["log"] + ["[derope] " + line])[-80:]
+        rc = proc.wait()
+        if rc != 0 or not redraw.exists() or not redraw.stat().st_size:
+            raise RuntimeError(f"再描画のtela終了コード {rc}")
+        job["stage"] = "Smooth-Derope: 元の速さへ復元中"; job["percent"] = 98
+        _status_cache["at"] = 0
+        base = [FFMPEG, "-y", "-i", str(redraw), "-i", str(before),
+                "-vf", "setpts=0.5*PTS,fps=24",
+                "-map", "0:v", "-map", "1:a?",
+                "-pix_fmt", "yuv420p", "-c:a", "copy",
+                "-movflags", "+faststart", "-shortest"]
+        r = subprocess.run(base + ["-c:v", "h264_nvenc", "-cq", "19",
+                                   str(final)],
+                           capture_output=True, text=True, timeout=1800)
+        if r.returncode != 0 or not final.exists() or not final.stat().st_size:
+            r = subprocess.run(base + ["-c:v", "libx264", "-crf", "18",
+                                       "-preset", "medium", str(final)],
+                               capture_output=True, text=True, timeout=3600)
+        if r.returncode != 0 or not final.exists() or not final.stat().st_size:
+            raise RuntimeError("速度復元に失敗: " + (r.stderr or "")[-300:])
+        final.replace(out)
+        elapsed = round(time.time() - t0, 1)
+        job["derope_info"] = {"ok": True, "elapsed": elapsed,
+                              "steps": 3, "denoise": 0.35,
+                              "frames_before": frames}
+        job["log"].append(
+            f"Smooth-Derope完了: {elapsed}秒（補正前はoutput_derope_before.mp4）")
+    except Exception as e:
+        if _job_deleted(job):
+            raise
+        job["derope_info"] = {"ok": False, "error": str(e),
+                              "elapsed": round(time.time() - t0, 1)}
+        job["log"].append(
+            f"Smooth-Derope失敗のため補正前動画を残したにゃん: {e}")
+        if before.exists() and before.stat().st_size:
+            shutil.copyfile(before, out)
+
 def run_job(job):
     jdir = JOBS_DIR / job["id"]; jdir.mkdir(exist_ok=True)
     for name, data in job.pop("images", []):
@@ -3171,6 +3273,8 @@ def run_job(job):
             if rc != 0 or not out.exists() or out.stat().st_size == 0:
                 tail = next((x for x in reversed(job["log"]) if "out of memory" in x or x.startswith("tela:")), "")
                 raise RuntimeError(f"tela終了コード {rc}。ログ末尾を確認してにゃん" + (f" / {tail}" if tail else ""))
+        if job.get("smooth_derope") and not MOCK:
+            run_smooth_derope(job, jdir, out, prompt_file, env)
         job["percent"] = 100; job["stage"] = "完了"; job["status"] = "done"
         job["size_bytes"] = out.stat().st_size
         job["out_ext"] = ".mp4"
@@ -5438,6 +5542,10 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
    <label style="font-weight:700;margin:0"><input id="cinemaMode" type="checkbox"> 🎬 シネマモード</label>
    <span class="note" id="cinemaNote" style="margin:0">ONでカメラ指定</span>
   </div>
+  <div class="row" style="margin-top:10px;align-items:center;min-height:24px">
+   <label style="font-weight:700;margin:0"><input id="smoothDerope" type="checkbox"> 🌀 激しい動き補正（Smooth-Derope）</label>
+   <span class="note" style="margin:0">2倍スロー→3ステップ再描画→復元。線の溶け対策・時間増</span>
+  </div>
   <div id="cameraBox" style="display:none" aria-hidden="true">
    <div class="cameraShutter top" aria-hidden="true"></div>
    <div class="cameraShutter bottom" aria-hidden="true"></div>
@@ -5662,7 +5770,7 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
   <div class="note">Anima: 生成画像は商用利用可、モデル自体は非商用ライセンスにゃん。公式: https://huggingface.co/circlestone-labs/Anima</div>
  </section>
 </main>
-<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v69 IMAGE UI VIDEO-LAYOUT + HISTORY + ANIMA IMG2IMG REFERENCE + COMFYUI AUTO-SETUP + ANIMA IMAGE MODE + TIMING DISPLAY + HONEST PROGRESS + FFMPEG AUTODISCOVER + PORT FALLBACK + MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
+<div class="foot"><span>TELA LOCAL ENGINE</span><span>WINDOWS PC // RTX RENDER NODE</span><span>DESIGN v70 SMOOTH-DEROPE + IMAGE UI VIDEO-LAYOUT + HISTORY + ANIMA IMG2IMG REFERENCE + COMFYUI AUTO-SETUP + ANIMA IMAGE MODE + TIMING DISPLAY + HONEST PROGRESS + FFMPEG AUTODISCOVER + PORT FALLBACK + MULTI-LORA ADVANCED + STORYBOARD SEGMENT DIALOGUE + EXTEND EXTERNAL SOURCE + REF ACCUMULATE + EXTEND ROW WRAP FIX + IDLE PCT CLEAR + EXTEND LONG-TAKE + IDENTITY INHERIT + SEAM QC + AUTO CONCAT + MODEL AUTO-DOWNLOAD + MULTI-GPU SELECT + QC ANIME SOFTEN + VRAM WHOLE-GPU LABEL + LIGHT PERCENT DARK + QC TUNE + AUDIO ROW SPACING + AUDIO ONE-LINE NOTES + DIALOGUE LABELS ABOVE + SHORT TEXT + MONITOR NAV + QC KEEP + PERCENT 60 + CYBER PERCENT + QC FEEDBACK REGENERATE + JOB DELETE ANYTIME + DIALOGUE + STORYBOARD DIALOGUE + SINGLE STATUS DISPLAY + STORYBOARD PROMPTIZE-ONLY + AUTO-QC + STORYBOARD + PROJECT REPORT + CUT FRAMING SEQUENCE + MULTI LIGHTING + CINEMA EXECUTION + OUTPUT MONITOR VIDEO + IN/OUT FRAME LABELS + BUSY GLOW ALL THEMES + ALL 95 MANNEQUIN + GIF + CRT CINEMA + EFFECTS + TIMING + JOB FOLD + RESTART CLEAR · VRAM FREE · NO BG LEAK · READABLE · I18N</span></div>
 </div>
 <script>
 const $=id=>document.getElementById(id);
@@ -6326,6 +6434,8 @@ $("voiceAudio").checked=localStorage.getItem("telaVoiceAudio")!=="0";
 $("sfxAudio").checked=localStorage.getItem("telaSfxAudio")!=="0";
 $("voiceAudio").addEventListener("change",()=>localStorage.setItem("telaVoiceAudio",$("voiceAudio").checked?"1":"0"));
 $("sfxAudio").addEventListener("change",()=>localStorage.setItem("telaSfxAudio",$("sfxAudio").checked?"1":"0"));
+$("smoothDerope").checked=localStorage.getItem("telaSmoothDerope")==="1";
+$("smoothDerope").addEventListener("change",()=>localStorage.setItem("telaSmoothDerope",$("smoothDerope").checked?"1":"0"));
 /* ===== v25: cinema camera picker (checkbox -> prompt) ===== */
 const CAMERA_CATS=[
  {id:"shot",ja:"ショットサイズ（複数=上から順に遷移）",en:"Shot size (multiple = sequence)",multi:true,opts:[
@@ -7139,6 +7249,8 @@ function updateMonitor(){
 }
 function togglePastJobs(){pastExpanded=!pastExpanded;pollMyJobs()}
 const jobState={};
+const openLogs=new Set(); // ログ欄の開閉状態をジョブごとに保持（2秒ポーリングの再描画で畳まれないように）
+function logToggled(id,el){if(el.open)openLogs.add(id);else openLogs.delete(id)}
 function jobCard(id,s){
   const label=s.status==="queued"?`⏳ ${esc(toneText("待ち"))}${s.position??"?"}${esc(toneText("番目"))}`:
     s.status==="running"?`🔴 ${esc(toneText(s.stage||"生成中"))} ${Math.floor(s.percent||0)}%`:
@@ -7156,7 +7268,7 @@ function jobCard(id,s){
      :`<video controls src="${u}"></video><a class="dl" href="${u}">${esc(toneText("⬇ 動画をダウンロード"))}</a>`)
      +`<button class="upbtn" onclick="upscaleFrom('${id}')">${esc(toneText("⬆ アップスケール"))}</button>`:""}
    ${s.saved_path?`<div class="savedpath">💾 ${esc(s.saved_path)}</div>`:""}
-   ${(s.log&&s.log.length)?`<details><summary>${esc(toneText("ログ"))}</summary><pre>${esc(toneText(s.log.join("\n")))}</pre></details>`:""}
+   ${(s.log&&s.log.length)?`<details${openLogs.has(id)?" open":""} ontoggle="logToggled('${id}',this)"><summary>${esc(toneText("ログ"))}</summary><pre>${esc(toneText(s.log.join("\n")))}</pre></details>`:""}
   </div>`;
 }
 async function pollMyJobs(){
@@ -7320,6 +7432,7 @@ fd.append("dialogue",JSON.stringify(dlgPayload()));
 syncVoiceForDialogue();
 fd.append("voice_audio",$("voiceAudio").checked?"1":"0");
 fd.append("sfx_audio",$("sfxAudio").checked?"1":"0");
+fd.append("smooth_derope",$("smoothDerope").checked?"1":"0");
 fd.append("camera",JSON.stringify(cameraSelection()));
 fd.append("camera_enabled",cinemaMode?"1":"0");
 fd.append("advanced_enabled",$("advancedMode").checked?"1":"0");
@@ -8904,6 +9017,7 @@ class H(BaseHTTPRequestHandler):
         keep_audio = form.getfirst("keep_audio", "1") != "0"
         voice_audio = form.getfirst("voice_audio", "1") != "0"
         sfx_audio = form.getfirst("sfx_audio", "1") != "0"
+        smooth_derope = form.getfirst("smooth_derope", "0") == "1"
         project_id = form.getfirst("project_id", "") or None
         if project_id and not load_project(project_id):
             project_id = None
@@ -8967,6 +9081,7 @@ class H(BaseHTTPRequestHandler):
                "mode": mode, "guide_video": guide_name,
                "char_descs": char_descs, "keep_audio": keep_audio,
                "voice_audio": voice_audio, "sfx_audio": sfx_audio,
+               "smooth_derope": smooth_derope,
                "camera": camera,
                "save_dir": save_dir, "out_ext": None, "saved_path": None,
                "project_id": project_id, "user_prompt": prompt,
