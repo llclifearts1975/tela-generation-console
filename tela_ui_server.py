@@ -1285,6 +1285,9 @@ ANIMA_PRESETS = {  # model -> (steps, cfg)
     "turbo": (10, 1.0), "aesthetic": (30, 4.0), "mid": (16, 2.0)}
 _anima_jobs = {}
 _anima_lock = threading.Lock()
+_anima_queue_ids = []  # 画像FIFO待ち行列（実行中は含まない）
+_anima_queue_cond = threading.Condition(_anima_lock)
+_anima_running = {"id": None}
 ANIMA_HISTORY = BASE / "anima_history.json"
 
 def _anima_save_history():
@@ -1326,6 +1329,8 @@ def anima_job_view(job):
             "error": job.get("error"), "elapsed": elapsed,
             "saved_path": job.get("saved_path"), "params": p,
             "created": job.get("created"), "stage": job.get("stage"),
+            "queue_position": (_anima_queue_ids.index(job["id"]) + 1
+                               if job.get("id") in _anima_queue_ids else 0),
             "percent": pct, "estimate": round(est, 1),
             "overtime": bool(job.get("status") == "running"
                              and (elapsed or 0) > est)}
@@ -1888,10 +1893,98 @@ def _anima_upload_image(path):
     sub = resp.get("subfolder") or ""
     return f"{sub}/{resp['name']}" if sub else resp["name"]
 
-def anima_run_job(job):
-    job["status"] = "running"; job["started"] = time.time()
-    job["stage"] = "生成中"
+def _anima_comfy_alive(timeout=3):
     try:
+        with urllib.request.urlopen(anima_comfy_base() + "/system_stats",
+                                    timeout=timeout) as r:
+            return r.status == 200
+    except Exception:
+        return False
+
+def _anima_launch_comfy():
+    """接続先がlocalhostで、モデル配置先からComfyUI portable本体が
+    特定できる場合だけ自動起動する。起動できたらTrue。"""
+    from urllib.parse import urlparse as _up
+    u = _up(anima_comfy_base())
+    if u.hostname not in ("127.0.0.1", "localhost"):
+        return False
+    port = u.port or 8189
+    for raw in anima_models_dirs():
+        models = Path(raw)
+        # .../ComfyUI/models -> portable root は2つ上
+        if models.name != "models" or models.parent.name != "ComfyUI":
+            continue
+        root = models.parent.parent
+        py = root / "python_embeded" / "python.exe"
+        main = models.parent / "main.py"
+        if not (py.is_file() and main.is_file()):
+            continue
+        # Animaモデル一式が揃う配置先だけ起動（別インスタンス誤起動防止。
+        # 片方だけある配置先を掴むとモデル不足で生成できない）
+        if not all((models / ANIMA_FILES[k][0] / ANIMA_FILES[k][1]).is_file()
+                   for k in ("turbo", "aesthetic", "clip", "vae")):
+            continue
+        env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+        log = open(BASE / "anima_comfy_autostart.log", "ab")
+        subprocess.Popen(
+            [str(py), "-s", str(main), "--windows-standalone-build",
+             "--disable-auto-launch", "--listen", "127.0.0.1",
+             "--port", str(port)],
+            cwd=str(root), env=env, stdout=log, stderr=log,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        return True
+    return False
+
+def _ensure_anima_comfy(job):
+    """ComfyUI未起動なら自動起動して待つ。即失敗させない。"""
+    if MOCK or _anima_comfy_alive():
+        return
+    job["stage"] = "ComfyUI起動待ち"
+    launched = False
+    try:
+        launched = _anima_launch_comfy()
+    except Exception as e:
+        job.setdefault("log", []).append(f"ComfyUI自動起動失敗: {e}")
+    if launched:
+        job.setdefault("log", []).append(
+            f"ComfyUI（{anima_comfy_base()}）を自動起動したにゃん")
+    deadline = time.time() + (300 if launched else 60)
+    while time.time() < deadline:
+        if _anima_comfy_alive():
+            return
+        time.sleep(3)
+    raise RuntimeError(
+        f"ComfyUI（{anima_comfy_base()}）に接続できないにゃん。"
+        "ComfyUIを起動してから再試行してにゃん")
+
+def _wait_video_idle(job):
+    """動画生成（実行中/キュー待ち/外部tela）が終わるまで画像を待たせる。
+    GPU競合で失敗させず、キューで順番実行する。"""
+    if MOCK:
+        return
+    waited = False
+    while True:
+        with queue_cond:
+            video_busy = bool(running["id"] or queue_ids)
+        external = tela_pids()
+        if not video_busy and not external:
+            break
+        job["status"] = "queued"
+        job["stage"] = "動画生成の完了待ち（キュー）"
+        if not waited:
+            job.setdefault("log", []).append("動画生成中ため画像はキューで待機")
+            waited = True
+        time.sleep(5)
+    if waited:
+        job.setdefault("log", []).append("動画生成が終わったので画像生成を開始")
+
+def anima_run_job(job):
+    job["started"] = time.time()
+    try:
+        _wait_video_idle(job)
+        job["status"] = "running"; job["started"] = time.time()
+        job["stage"] = "生成中"
+        _ensure_anima_comfy(job)
         if MOCK:
             time.sleep(1)
             src = BASE / "cyber_preview_20261219.png"
@@ -1903,8 +1996,13 @@ def anima_run_job(job):
             job["out_path"] = str(out)
         else:
             if job["params"].get("ref_path"):
-                job["params"]["ref_name"] = _anima_upload_image(
-                    job["params"]["ref_path"])
+                try:
+                    job["params"]["ref_name"] = _anima_upload_image(
+                        job["params"]["ref_path"])
+                except Exception as e:
+                    raise RuntimeError(
+                        f"ComfyUI（{anima_comfy_base()}）へ参照画像を"
+                        f"送れないにゃん。ComfyUI起動を確認してにゃん: {e}")
             graph = anima_build_graph(job["params"])
             try:
                 resp = json.loads(_anima_http("/prompt", {"prompt": graph}))
@@ -1949,6 +2047,28 @@ def anima_run_job(job):
         job["status"] = "error"; job["error"] = str(e); job["stage"] = "失敗"
     job["elapsed"] = round(time.time() - job["started"], 1)
     _anima_save_history()
+
+def _anima_dispatcher():
+    """画像ジョブ単一ワーカー: FIFOで1件ずつ実行する。"""
+    while True:
+        with _anima_queue_cond:
+            while not _anima_queue_ids:
+                _anima_queue_cond.wait()
+            jid = _anima_queue_ids.pop(0)
+            job = _anima_jobs.get(jid)
+            if not job or job.get("status") != "queued":
+                continue
+            _anima_running["id"] = jid
+        try:
+            anima_run_job(job)
+        except Exception as e:
+            job["status"] = "error"; job["error"] = str(e); job["stage"] = "失敗"
+        with _anima_queue_cond:
+            if _anima_running["id"] == jid:
+                _anima_running["id"] = None
+            _anima_queue_cond.notify_all()
+
+threading.Thread(target=_anima_dispatcher, daemon=True).start()
 
 def anima_make_merged():
     """Turbo+Aesthetic 50:50 を単一ファイルへ焼く（8GB VRAM用）。
@@ -4519,7 +4639,8 @@ h1 .thin{font-weight:300;color:#cfe9ff}
  border:1px solid rgba(0,229,255,.4);padding:5px 8px;background:rgba(0,229,255,.06)}
 .chip.pink{color:#ff8ac8;border-color:rgba(255,46,166,.45);background:rgba(255,46,166,.07)}
 /* status banner */
-#busyBanner{flex:0 0 560px;min-height:120px;display:flex;align-items:center;gap:12px;padding:8px 18px;
+.busyWrap{flex:0 0 560px;display:flex;flex-direction:column;gap:8px}
+#busyBanner{flex:1;min-height:120px;display:flex;align-items:center;gap:12px;padding:8px 18px;
  border:1px solid rgba(0,255,163,.5);background:linear-gradient(100deg,rgba(0,255,163,.12),rgba(5,18,20,.92));
  clip-path:polygon(0 0,calc(100% - 18px) 0,100% 18px,100% 100%,18px 100%,0 calc(100% - 18px));
  box-shadow:0 0 26px rgba(0,255,163,.12)}
@@ -4532,7 +4653,23 @@ h1 .thin{font-weight:300;color:#cfe9ff}
 #busyText{font-size:16px;font-weight:800;letter-spacing:.03em}
 @font-face{font-family:'OrbitronPct';src:url(data:font/woff2;base64,d09GMgABAAAAAASIAA8AAAAACSwAAAQuAAIAQgAAAAAAAAAAAAAAAAAAAAAAAAAAGyAcKgZgP1NUQVQqADwRCAqKWIg2ATYCJAMwCxoABCAFgUoHIAwHG+gGIK4HeENM9TuoqGIIVVUHYaQl1G7mrffjywVPZMf7ZubuPnY/Q99GUgexpFQBKpNOfTodjMu7BzSASITbHCLT4iL7MoBi3v//bX5J2JbNLxn6zgt92ogJ4qSKl/SXzUJbaCZp2xudAOb/jWDy9SY54f9/fm1WHh4hQvKooZKI8e7j/u8QkaWlVfG2Eq2LS7SUPOSZrmEoUUnUwKBwvZY99t69ESCbspRHOnftPRgaEcD/AQCRp1RH58aZOmrudGRAYO9IVy1NDLpGGwC9hnOR4VhKMs1QQH/neEluqEYL+/2fA0+EYafUzvoWqIgiCJkIUDT1l0UXTJg4t5oMRBIT1QEKrLrNKB5RfQgJFtQdCp8URv3+e0KLCTKH5aH0ewBKdnz5EtF4u2ZHDjMpIGguG0pcjiTOoNJMW7JIhhXYHI0CviaHKi44XpGNmXFOssQsErPn9Ylb85e1kdP76sh00ceF7uMkp3enyHSZ4NdswwnRPXuIi5hIbH4AJVbFvHlHNk22zPZ/UoxFdw/Xiou2uzC4Na/nXJi61WhkNGe+KuwqOrnM8mlsRBbmOWVCNuPFIVk9RORCrjfkn3NEYHOck8AjOMobFwG5RudwclQoBFfkZkDzwTLNAxKZ4JmKRGpPzD1ymLmHHTKHWCLJcDVRhh6cQ2ApaTWkDORY1wzmDgHTa8N9Gb13F3p2nDgu2x5tsXpOwaLjs4Cw62rbv7EXvHmZn7JiyQqehJedi9uh6HHHmXAfxbCdztle6srddjBUG5rm6VOMCudx4Rd/9FXf9Za1oHgou+KYujrawQK23dBmtv1MSoUyLGuYUl0ENK5uuYEH4XbRcrCW0MJv12OOXm/cb1lt05y1LGDrja0YXmxjuIZhb7cg8EpPpR6lurvc5dqdJY86S9aP3jj62piOPF/mCaPceqCOsIK+iuWZx0FDld+s6bWUCp8Ys2kgrh0Dx4WH+NMN9297U4dQdBnmQIHYJ3L0r5xhq7q8oI1q2t3GZ7hmezEMmi3szlx4tEiwzQ0qr5aNOFk1a6o3e3uIRLKgjvVRosxWyc48vAoPqwwuTmhE1NJWzdlq9csMTAWPqunthILTcLFfQq0kM45sgtjnoH/XY1lWsGNXs822Xc15ZTiuhUAYHYeyspQ2B1f/7xv7Lz8EiHGJHwJlQMksKAln48Zv6ogc+3JN1Y8H4H8AlI5HBrfeHpHX+jdG/AR4bjkWAN/7lI4QsE26BRIUAIEfv/JjhFzALAjt9F7+yDxxkE7EXGlhjjTRdxJV15oWOoaZZ68zje2J+iRyzyDIMwiyX0JfiEhEByEfRKnkkq+MqEh5SNhtVRDwDP+PyVDIZMKoJJMCqqmkjFIiySGPGorJoBIwFvVLn0k8jpwUzyP/pXyod1TJwJOy/EnZEAHgPxrSum/Jf/mlyAcAAAA=) format('woff2');font-weight:800;font-display:swap}
 #busyPct{margin-left:auto;font:800 95px/.9 'OrbitronPct','Bahnschrift',Consolas,monospace;color:var(--cyan);min-width:295px;text-align:right;letter-spacing:-.02em;text-shadow:0 0 18px rgba(0,229,255,.55),0 0 42px rgba(255,46,166,.35);transform:skewX(-4deg)} #busyBanner.busy #busyPct{text-shadow:0 0 18px rgba(255,56,96,.75),0 0 46px rgba(255,46,166,.5)}
-@media(max-width:1100px){#busyBanner{flex-basis:470px;min-height:100px}#busyPct{font-size:70px;min-width:217px}}@media(max-width:640px){#busyBanner{min-height:72px}#busyPct{font-size:43px;min-width:136px}} #busyBanner.busy #busyPct{color:#ff8fa8} #busySub{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:3px}
+@media(max-width:1100px){.busyWrap{flex-basis:470px}#busyBanner{min-height:100px}#busyPct{font-size:70px;min-width:217px}}@media(max-width:640px){#busyBanner{min-height:72px}#busyPct{font-size:43px;min-width:136px}} #busyBanner.busy #busyPct{color:#ff8fa8} #busySub{display:block;font-size:12px;font-weight:400;color:var(--muted);margin-top:3px}
+/* v72: quick convert/generate under progress % (settings toggle) */
+#quickActions{display:none;gap:8px}
+body.quick-on #quickActions{display:flex}
+body.quick-on #busyBanner{min-height:82px;padding:4px 18px}
+body.quick-on #busyPct{font-size:62px;min-width:196px}
+@media(max-width:1100px){body.quick-on #busyPct{font-size:52px;min-width:164px}}
+@media(max-width:640px){body.quick-on #busyPct{font-size:38px;min-width:120px}body.quick-on #busyBanner{min-height:64px}}
+#quickActions button{flex:1;width:auto;padding:12px 8px;font-size:15px}
+#quickExpand{background:linear-gradient(95deg,var(--violet),var(--magenta))}
+#quickGo{color:#02131a;background:linear-gradient(95deg,var(--cyan),#35b6ff 45%,var(--violet))}
+body[data-theme="light"] #quickGo{color:#fff;background:linear-gradient(95deg,#2563eb,#7c3aed)}
+body[data-theme="pastel"] #quickGo{color:#fff;background:linear-gradient(95deg,#f472b6,#c084fc 55%,#7dd3fc)}
+body[data-theme="pastel"] #quickExpand{background:linear-gradient(95deg,#c084fc,#f472b6)}
+body[data-theme="noir"] #quickGo{color:#111;background:linear-gradient(95deg,#f5f5f5,#d4d4d4 50%,#f97316)}
+body[data-theme="noir"] #quickExpand{background:linear-gradient(95deg,#404040,#f97316)}
+#quickActions button:disabled{opacity:.45;cursor:wait}
 /* ===== layout ===== */
 .grid{display:grid;grid-template-columns:430px minmax(640px,1fr) 450px;gap:18px;align-items:start}
 .panel{position:relative;background:var(--panel);border:1px solid var(--line2);
@@ -5564,7 +5701,7 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
   <div class="sub">IN／OUT＋参照＋プロンプトで動画生成にゃん</div>
   <div class="chips"><span class="chip">MINIMAX H3</span><span class="chip">LOCAL RENDER</span><span class="chip">24 FPS</span><span class="chip pink">QUEUE ×20</span></div>
  </div></div>
- <div id="busyBanner"><span id="busyDot"></span><span><span id="busyText">状態を確認中…</span><span id="busySub"></span></span><span id="busyPct"></span></div>
+ <div class="busyWrap"><div id="busyBanner"><span id="busyDot"></span><span><span id="busyText">状態を確認中…</span><span id="busySub"></span></span><span id="busyPct"></span></div><div id="quickActions"><button id="quickExpand" type="button">✨ プロンプトに変換</button><button id="quickGo" type="button">▶ 生成する</button></div></div>
 </header>
 <button id="settingsBtn" type="button" aria-label="設定" aria-expanded="false" title="設定 / Settings">⚙</button>
 <div class="themebar" id="settingsPanel" aria-label="設定">
@@ -5600,7 +5737,7 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
   <span id="saveNote">完成品もここへ保存にゃん</span></div>
  <div class="setgroup"><span class="tlabel">🛠 ADVANCED / 詳細設定</span>
   <label style="font-weight:400;margin:0"><input id="advancedMode" type="checkbox"> 詳細設定（マルチLoRA）</label>
-  <span class="note" style="margin:0">ONの間だけ生成画面にLoRAパネルが出るにゃん</span></div>
+  <span class="note" style="margin:0">ONの間だけ生成画面にLoRAパネルが出るにゃん</span><label style="font-weight:400;margin:0"><input id="quickActionsMode" type="checkbox" checked> 上部に変換・生成ボタン</label><span class="note" style="margin:0">ONで進捗％の下に変換・生成ボタンを出すにゃん（スクロール不要）</span></div>
 </div>
 
 
@@ -7535,6 +7672,31 @@ async function loraFetch(){
  }catch(e){$("loraStatus").textContent=toneText("LoRA一覧エラー: ")+e.message}
  loraRender();
 }
+/* v72 quick actions: delegate to original buttons, sync disabled/text.
+   画像モードでは変換・生成とも画像側ボタンへ自動移行する。 */
+function quickTargets(){
+ const image=document.body.dataset.telaMode==="image";
+ return image?[$("animaExpand"),$("animaGo")]:[$("expand"),$("go")];}
+function syncQuick(){
+ const qe=$("quickExpand"),qg=$("quickGo");if(!qe||!qg)return;
+ const [te,tg]=quickTargets();if(!te||!tg)return;
+ qe.disabled=te.disabled;qg.disabled=tg.disabled;
+ qe.textContent=te.textContent;
+ qg.textContent=document.body.dataset.telaMode==="image"
+  ?"▶ キューに追加する（生成）":tg.textContent;}
+$("quickExpand").onclick=()=>{const [te]=quickTargets();
+ if(te&&!te.disabled)te.click();syncQuick()};
+$("quickGo").onclick=()=>{const [,tg]=quickTargets();
+ if(tg&&!tg.disabled)tg.click();syncQuick()};
+["expand","go","animaExpand","animaGo"].forEach(id=>{
+ const el=$(id);if(el)new MutationObserver(syncQuick).observe(el,
+  {attributes:true,attributeFilter:["disabled"],childList:true,
+   characterData:true,subtree:true});});
+setInterval(syncQuick,1000);syncQuick();
+function applyQuick(on){document.body.classList.toggle("quick-on",on);
+ $("quickActionsMode").checked=on;localStorage.setItem("telaQuickActions",on?"1":"0");}
+$("quickActionsMode").addEventListener("change",e=>applyQuick(e.target.checked));
+applyQuick(localStorage.getItem("telaQuickActions")!=="0");
 $("advancedMode").addEventListener("change",e=>{
  $("loraBox").style.display=e.target.checked?"block":"none";
  localStorage.setItem("telaAdvanced",e.target.checked?"1":"0");
@@ -7944,10 +8106,12 @@ if($("key").value)projRefresh();
 let animaLoraFiles=[];
 let animaSelId=null,animaHist=[];
 function animaTab(image){
+ document.body.dataset.telaMode=image?"image":"video";
  document.querySelector("main.grid").style.display=image?"none":"";
  $("animaPanel").style.display=image?"":"none";
  $("tabVideo").classList.toggle("on",!image);
  $("tabImage").classList.toggle("on",image);
+ if(typeof syncQuick==="function")syncQuick();
  const sys=$("sysmon");
  if(image){$("animaSysmonSlot").appendChild(sys);
   const keyLabel=document.querySelector('label .en')&&
@@ -8238,6 +8402,10 @@ $("animaGo").onclick=async()=>{
   const j=await r.json();
   if(!r.ok)throw new Error(j.error||r.status);
   const id=j.id,t0=Date.now();
+  $("animaGo").disabled=false;
+  $("animaJobStatus").textContent=
+   `キューに追加したにゃん（${j.queue_position||1}番目）`;
+  animaSetState("busy","キュー待ち","順番が来たら生成するにゃん",3);
   const timer=setInterval(async()=>{
    try{
     const s=await (await fetch(`/api/anima/jobs/${id}?key=`+
@@ -8258,7 +8426,9 @@ $("animaGo").onclick=async()=>{
      animaSetState("busy",s.overtime?"仕上げ中（デコード/保存）":(s.stage||"生成中"),
       `経過${fmtDur(s.elapsed||sec)}／推定約${fmtDur(s.estimate||0)}${s.overtime?"・推定超過":""}`,
       s.percent??3);
-     $("animaJobStatus").textContent=`生成中だにゃん… ${sec}秒経過`;
+     $("animaJobStatus").textContent=s.status==="queued"
+      ?`キュー待ちだにゃん… ${s.stage||""}`
+      :`生成中だにゃん… ${sec}秒経過`;
     }
    }catch(e){/* 一時的な取得失敗は次回ポーリングで回復 */}
   },2000);
@@ -8735,11 +8905,15 @@ class H(BaseHTTPRequestHandler):
                    "params": params, "save_dir": save_dir, "log": [],
                    "error": None, "elapsed": None, "saved_path": None,
                    "created": time.time(), "stage": "待機中"}
-            with _anima_lock:
+            with _anima_queue_cond:
+                if len(_anima_queue_ids) >= MAX_QUEUE:
+                    self.send_json({"error": f"画像キューがいっぱいだにゃん（最大{MAX_QUEUE}件待ち）"}, 429); return
                 _anima_jobs[job["id"]] = job
-            threading.Thread(target=anima_run_job, args=(job,),
-                             daemon=True).start()
-            self.send_json({"ok": True, "id": job["id"], "params": params})
+                _anima_queue_ids.append(job["id"])
+                pos = len(_anima_queue_ids) + (1 if _anima_running["id"] else 0)
+                _anima_queue_cond.notify_all()
+            self.send_json({"ok": True, "id": job["id"], "params": params,
+                            "queue_position": pos})
             return
         if path == "/api/lora-presets":
             length = int(self.headers.get("Content-Length", 0))
