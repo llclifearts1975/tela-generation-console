@@ -1282,7 +1282,17 @@ ANIMA_FILES = {
     "vae": ("vae", "qwen_image_vae.safetensors", 253806246),
 }
 ANIMA_PRESETS = {  # model -> (steps, cfg)
-    "turbo": (10, 1.0), "aesthetic": (30, 4.0), "mid": (16, 2.0)}
+    "turbo": (10, 1.0), "aesthetic": (30, 4.0), "mid": (16, 2.0),
+    "animagine": (28, 5.0)}
+# NSFW特化（商用可）: Animagine XL 4.0 Opt。CreativeML Open RAIL++-M、
+# 商用・改変・配布可（公式モデルカード明記）。
+# https://huggingface.co/cagliostrolab/animagine-xl-4.0
+ANIMAGINE_FILE = "animagine-xl-4.0-opt.safetensors"
+# 動画NSFW特化LoRA（商用可をCivitAI公式APIで確認済み 2026-12-27）。
+# 2dan1m: allowCommercialUse に Image/Sell 含む、クレジット不要。
+# https://civitai.com/api/v1/models/2860624
+NSFW_VIDEO_LORA = {"file": "2d_nsfw_minimax_h3_v1.safetensors",
+                   "strength": 0.9, "enabled": True}
 _anima_jobs = {}
 _anima_lock = threading.Lock()
 _anima_queue_ids = []  # 画像FIFO待ち行列（実行中は含まない）
@@ -1821,6 +1831,38 @@ def anima_build_graph(p):
         g[str(nid[0])] = {"class_type": cls, "inputs": inputs}
         return str(nid[0])
     model_kind = p["model"]
+    if model_kind == "animagine":
+        ck = node("CheckpointLoaderSimple", ckpt_name=ANIMAGINE_FILE)
+        model_node, clip_src, vae_src = ck, [ck, 1], [ck, 2]
+        for e in p["loras"]:
+            if e.get("enabled", True):
+                ln = node("LoraLoader", model=[model_node, 0],
+                          clip=clip_src, lora_name=e["file"],
+                          strength_model=e["strength"],
+                          strength_clip=e["strength"])
+                model_node, clip_src = ln, [ln, 1]
+        pos = node("CLIPTextEncode", clip=clip_src, text=p["prompt"])
+        neg = node("CLIPTextEncode", clip=clip_src, text=p["negative"])
+        if p.get("ref_name"):
+            load = node("LoadImage", image=p["ref_name"])
+            scale = node("ImageScale", image=[load, 0],
+                         upscale_method="lanczos", width=p["width"],
+                         height=p["height"], crop="center")
+            latent = node("VAEEncode", pixels=[scale, 0], vae=vae_src)
+            denoise = p.get("denoise", 0.55)
+        else:
+            latent = node("EmptyLatentImage", width=p["width"],
+                          height=p["height"], batch_size=1)
+            denoise = 1.0
+        sample = node("KSampler", model=[model_node, 0],
+                      positive=[pos, 0], negative=[neg, 0],
+                      latent_image=[latent, 0], seed=p["seed"],
+                      steps=p["steps"], cfg=p["cfg"],
+                      sampler_name="euler_ancestral", scheduler="normal",
+                      denoise=denoise)
+        dec = node("VAEDecode", samples=[sample, 0], vae=vae_src)
+        node("SaveImage", images=[dec, 0], filename_prefix="tela_animagine")
+        return g
     if model_kind == "mid" and anima_file_path("merged"):
         model_node = node("UNETLoader",
                           unet_name=ANIMA_FILES["merged"][1],
@@ -4156,6 +4198,24 @@ def _resolve_chain(src):
             j["chain_id"] = cid; j["chain_index"] = i; _save_meta(j)
     return ch
 
+def _resolve_chain_branch(src):
+    """分岐延長: 元動画までの区間を共有したまま新しい枝チェーンを作る。
+    共有区間の chain_id は書き換えない（元の枝を壊さない）。"""
+    ch = _chain_of(src)
+    if src.get("_concat_source") and src.get("concat_segments"):
+        segs = list(src["concat_segments"])
+    elif ch and src["id"] in ch["segments"]:
+        segs = ch["segments"][:ch["segments"].index(src["id"]) + 1]
+    elif src.get("concat_segments"):
+        segs = list(src["concat_segments"])
+    else:
+        segs = [src["id"]]
+    cid = uuid.uuid4().hex
+    ch2 = {"id": cid, "segments": segs, "created": time.time(),
+           "stale_from": None, "branch_from": src["id"]}
+    chains[cid] = ch2
+    return ch2
+
 def _enqueue_new(new_jobs):
     """複数ジョブを原子的にキュー投入。容量不足ならNone。"""
     with queue_cond:
@@ -4372,8 +4432,9 @@ def create_extend(src_id, body):
     seconds = max(1.0, min(30.0, seconds))
     seed_mode = str(body.get("seed_mode") or "increment")
     base_seed = int(src.get("seed") or 42)
+    branch = bool(body.get("branch"))
     with _chain_lock:
-        chain = _resolve_chain(src)
+        chain = _resolve_chain_branch(src) if branch else _resolve_chain(src)
         total = len(chain["segments"]) + repeat
         if total > EXTEND_MAX_SEGMENTS:
             return None, (400, f"区間は合計{EXTEND_MAX_SEGMENTS}までだにゃん"
@@ -4425,7 +4486,8 @@ def create_extend(src_id, body):
                                if j.get("mode") != "concat"]
         chain["stale_from"] = None
     mode = src.get("mode") or "normal"
-    return {"chain_id": chain["id"],
+    return {"chain_id": chain["id"], "branch": branch,
+            "source_job_id": src_id,
             "job_ids": [j["id"] for j in new_jobs if j.get("mode") != "concat"],
             "concat_job_id": concat["id"] if concat else None,
             "segments": chain["segments"], "ahead": ahead,
@@ -4819,6 +4881,7 @@ body[data-theme="light"] .monitor-nav button,body[data-theme="pastel"] .monitor-
 .extdrop{margin-top:10px;padding:14px 12px;border:2px dashed var(--line2);border-radius:10px;
  text-align:center;cursor:pointer;font-size:13px;line-height:1.6}
 .extdrop.drag{border-color:var(--cyan);background:rgba(0,229,255,.08)}
+.extpanel.drag{outline:3px dashed var(--cyan);outline-offset:-6px;background:rgba(0,229,255,.06)}
 .extdrop input{display:none}
 #extendGo{width:100%;margin-top:10px;padding:13px 10px;font-size:14px;color:#02131a;
  background:linear-gradient(95deg,var(--cyan),#35b6ff 45%,var(--violet))}
@@ -4829,6 +4892,12 @@ body[data-theme="light"] .monitor-nav button,body[data-theme="pastel"] .monitor-
 body[data-theme="light"] .seg button,body[data-theme="pastel"] .seg button,
 body[data-theme="light"] .chainbar button,body[data-theme="pastel"] .chainbar button{color:#243447}
 #extendGo:disabled{opacity:.45}
+.extthumbs{display:grid;grid-template-columns:repeat(4,1fr);gap:6px;margin:6px 0}
+.extthumbs:empty{display:none}
+.extthumb{padding:0;border:2px solid transparent;background:none;cursor:pointer;position:relative}
+.extthumb img{width:100%;aspect-ratio:16/9;object-fit:cover;display:block}
+.extthumb.sel{border-color:var(--cyan);box-shadow:0 0 10px rgba(0,229,255,.6)}
+.extthumb span{position:absolute;left:2px;bottom:2px;font-size:10px;background:rgba(0,0,0,.65);color:#fff;padding:1px 5px;border-radius:6px}
 #extendGo.attract{box-shadow:0 0 0 2px var(--cyan),0 0 22px rgba(0,229,255,.55)}
 .chain{display:flex;gap:6px;flex-wrap:wrap;align-items:stretch;margin-top:10px}
 .seg{border:1px solid var(--line2);border-radius:8px;padding:6px 8px;font-size:12px;min-width:74px}
@@ -5737,7 +5806,9 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
   <span id="saveNote">完成品もここへ保存にゃん</span></div>
  <div class="setgroup"><span class="tlabel">🛠 ADVANCED / 詳細設定</span>
   <label style="font-weight:400;margin:0"><input id="advancedMode" type="checkbox"> 詳細設定（マルチLoRA）</label>
-  <span class="note" style="margin:0">ONの間だけ生成画面にLoRAパネルが出るにゃん</span><label style="font-weight:400;margin:0"><input id="quickActionsMode" type="checkbox" checked> 上部に変換・生成ボタン</label><span class="note" style="margin:0">ONで進捗％の下に変換・生成ボタンを出すにゃん（スクロール不要）</span></div>
+  <span class="note" style="margin:0">ONの間だけ生成画面にLoRAパネルが出るにゃん</span><label style="font-weight:400;margin:0"><input id="quickActionsMode" type="checkbox" checked> 上部に変換・生成ボタン</label><span class="note" style="margin:0">ONで進捗％の下に変換・生成ボタンを出すにゃん（スクロール不要）</span>
+  <label style="font-weight:400;margin:0">デフォルトモード <select id="defaultMode" style="width:auto"><option value="normal">通常</option><option value="nsfw">NSFW</option></select></label>
+  <span class="note" style="margin:0">NSFW時は画像セーフ設定がNSFW・モデルがAnimagine特化、動画は特化LoRA構成に切り替わるにゃん</span></div>
 </div>
 
 
@@ -5753,7 +5824,8 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
  </div>
 </div>
 
-<div class="modetabs" style="display:flex;gap:8px;margin:10px 0">
+<div class="modetabs" style="display:flex;gap:8px;margin:10px 0;align-items:center">
+ <span id="nsfwBadge" style="display:none;padding:6px 12px;border-radius:999px;background:#e0245e;color:#fff;font-weight:700">NSFWモード</span>
  <button type="button" id="tabVideo" style="width:auto;padding:10px 18px">🎬 動画</button>
  <button type="button" id="tabImage" style="width:auto;padding:10px 18px">🖼 画像（Anima）</button>
 </div>
@@ -5933,6 +6005,10 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
     <label class="extdrop" id="extendDrop">🎞 外部動画素材をここにドラッグ＆ドロップ（クリックで選択もOK）<br><span class="note">Telaで作っていない動画からでも続きを作れるにゃん（mp4 / webm / mov）</span>
      <input id="extendSourceFile" type="file" accept="video/mp4,video/webm,video/quicktime,.mkv,.m4v"></label>
     <div id="extendSourceStatus" class="note"></div>
+    <label>OUTフレームに使う動画（サムネイルで選択）<span class="en">EXTEND SOURCE</span></label>
+    <div id="extendThumbs" class="extthumbs"></div>
+    <div id="extendSourceLabel" class="note"></div>
+    <label class="extcheck"><input id="extendBranch" type="checkbox" checked><span>🌿 同じ元動画から分岐して延長（元動画を保持して何度も生成）</span></label>
     <label>次の動き（プロンプト・編集OK）<span class="en">NEXT PROMPT</span></label>
     <textarea id="extendPrompt" placeholder="例：ゆっくり振り返って、小さく手を振る"></textarea>
     <div class="extrow">
@@ -5988,6 +6064,7 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
    <option value="turbo">Turbo（10step・CFG1・高速）</option>
    <option value="aesthetic">Aesthetic（30step・CFG4・淡い）</option>
    <option value="mid">中間マージ（16step・CFG2）</option>
+   <option value="animagine">Animagine XL 4.0 Opt（NSFW特化・商用可・28step・CFG5）</option>
   </select>
   <div class="note">中間マージは単一ファイルがあれば8GB VRAMでも動くにゃん。無い場合は両モデル同時ロードでVRAM約9.3GB使うにゃん。
    <button type="button" id="animaMerge" style="width:auto;padding:6px 10px;margin-top:6px">中間マージ単一ファイルを作成</button></div>
@@ -6017,7 +6094,7 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
   <textarea id="animaIdea" placeholder="例：午後の教室の窓際で本を持つ女性、柔らかい水彩風"></textarea>
   <div class="row convert">
    <div><label>安全タグ<span class="en">SAFETY</span></label>
-    <select id="animaSafety"><option value="safe">safe</option><option value="sensitive">sensitive</option><option value="nsfw">nsfw</option></select></div>
+    <select id="animaSafety"><option value="safe">safe</option><option value="sensitive">sensitive</option><option value="nsfw">nsfw</option><option value="explicit">explicit</option></select></div>
    <div><button id="animaExpand" type="button">✨ プロンプトに変換</button></div>
   </div>
   <div id="animaExpandStatus" class="note"></div>
@@ -7318,9 +7395,23 @@ function renderQC(){
 
 /* ===== v60 extend (long take) UI ===== */
 let extendInfo=null,extendInfoFor=null,chainData=null,chainSig="",extendDirty=false;
+let extendSourceId=null,extendSourcePinned=false,extendThumbSig="";
+function extendSrcId(){return (extendSourcePinned&&extendSourceId&&jobState[extendSourceId]&&jobState[extendSourceId].status==="done")?extendSourceId:monitorJobId}
+function selectExtendSource(id){extendSourceId=id;extendSourcePinned=true;extendInfoFor=null;extendDirty=false;chainSig="";extendThumbSig="";renderExtend()}
+function renderExtendThumbs(){
+ const box=$("extendThumbs");if(!box)return;
+ const ids=doneJobIds().filter(id=>jobState[id].out_ext!==".png"&&jobState[id].mode!=="upscale");
+ const src=extendSrcId();
+ const sig=ids.join(",")+"|"+src+"|"+($("key").value?"k":"");
+ if(sig===extendThumbSig)return;extendThumbSig=sig;
+ box.innerHTML=ids.map((id,i)=>`<button type="button" class="extthumb${id===src?" sel":""}" onclick="selectExtendSource('${id}')" title="${esc(toneText("この動画の最終フレームをOUT/延長の起点にするにゃん"))}"><img loading="lazy" src="/api/jobs/${id}/qc-frame?t=-1&key=${encodeURIComponent($("key").value)}" alt=""><span>${i+1}${id===src?" ✓OUT":""}</span></button>`).join("");
+ const lab=$("extendSourceLabel");
+ if(lab)lab.textContent=src?("OUT起点: "+(ids.indexOf(src)+1)+"番目の動画の最終フレーム"+(extendSourcePinned?"（固定中）":"")):"";
+}
 $("extendPrompt").addEventListener("input",()=>{extendDirty=true});
 function extendEnabled(){
- const s=monitorJobId?jobState[monitorJobId]:null;
+ const id=extendSrcId();
+ const s=id?jobState[id]:null;
  return !!(s&&s.status==="done"&&s.out_ext!==".png"&&s.mode!=="upscale");
 }
 async function renderExtend(){
@@ -7328,14 +7419,16 @@ async function renderExtend(){
  const on=extendEnabled();
  btn.disabled=!on;
  btn.classList.toggle("attract",on);
+ renderExtendThumbs();
  if(!on){$("extendBadge").textContent="";return}
- if(extendInfoFor!==monitorJobId&&$("key").value){
-  extendInfoFor=monitorJobId;
+ const srcId=extendSrcId();
+ if(extendInfoFor!==srcId&&$("key").value){
+  extendInfoFor=srcId;
   try{
-   const r=await fetch("/api/jobs/"+monitorJobId+"/extend-info?key="+
+   const r=await fetch("/api/jobs/"+srcId+"/extend-info?key="+
     encodeURIComponent($("key").value));
    const j=await r.json();
-   if(r.ok&&extendInfoFor===monitorJobId){
+   if(r.ok&&extendInfoFor===srcId){
     extendInfo=j;
     if(!extendDirty&&j.prompt)$("extendPrompt").value=j.prompt;
     $("extendBadge").textContent=toneText(j.identity?
@@ -7344,7 +7437,7 @@ async function renderExtend(){
     chainSig="";renderChain();
    }
   }catch(e){}
- }else if(extendInfo&&extendInfoFor===monitorJobId){
+ }else if(extendInfo&&extendInfoFor===srcId){
   renderChain();
  }
 }
@@ -7383,6 +7476,7 @@ async function renderChain(){
 }
 async function uploadExtendSource(file){
  if(!file)return;
+ if(!/\.(mp4|webm|mov|mkv|m4v)$/i.test(file.name)&&!(file.type||"").startsWith("video/")){$("extendSourceStatus").textContent=toneText("動画ファイル（mp4 / webm / mov）を落としてにゃん");return}
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
  localStorage.setItem("telaKey",$("key").value);
  const fd=new FormData();
@@ -7398,7 +7492,7 @@ async function uploadExtendSource(file){
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
   myJobIds=[j.id,...myJobIds.filter(x=>x!==j.id)].slice(0,20);
   localStorage.setItem("telaMyJobs",JSON.stringify(myJobIds));
-  monitorJobId=j.id;monitorPinned=true;extendInfoFor=null;extendDirty=false;chainSig="";
+  monitorJobId=j.id;monitorPinned=true;extendSourceId=j.id;extendSourcePinned=true;extendThumbSig="";extendInfoFor=null;extendDirty=false;chainSig="";
   const ex=j.external_source||{};
   $("extendSourceStatus").textContent=toneText("外部動画素材を登録したにゃん")+
    `：${ex.name||file.name} ${ex.duration?ex.duration.toFixed(1):"?"}${toneText("秒")} ${ex.width||"?"}x${ex.height||"?"}`;
@@ -7410,7 +7504,18 @@ $("extendSourceFile").onchange=e=>{uploadExtendSource(e.target.files[0]);e.targe
  e.preventDefault();$("extendDrop").classList.add("drag")}));
 ["dragleave","drop"].forEach(ev=>$("extendDrop").addEventListener(ev,e=>{
  e.preventDefault();$("extendDrop").classList.remove("drag")}));
-$("extendDrop").addEventListener("drop",e=>uploadExtendSource(e.dataTransfer.files[0]));
+$("extendDrop").addEventListener("drop",e=>{e.stopPropagation();uploadExtendSource(e.dataTransfer.files[0])});
+/* 延長パネル全体をドロップ先に（外部動画をどこに落としても起点になる） */
+["dragover","dragenter"].forEach(ev=>$("extendPanel").addEventListener(ev,e=>{
+ if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files")){e.preventDefault();$("extendPanel").classList.add("drag");$("extendDrop").classList.add("drag")}}));
+["dragleave","drop"].forEach(ev=>$("extendPanel").addEventListener(ev,e=>{
+ if(ev==="dragleave"&&$("extendPanel").contains(e.relatedTarget))return;
+ $("extendPanel").classList.remove("drag");$("extendDrop").classList.remove("drag")}));
+$("extendPanel").addEventListener("drop",e=>{
+ if(e.dataTransfer&&e.dataTransfer.files.length){e.preventDefault();uploadExtendSource(e.dataTransfer.files[0])}});
+/* ドロップを外してもブラウザが動画へ遷移しないように */
+["dragover","drop"].forEach(ev=>document.addEventListener(ev,e=>{
+ if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files"))e.preventDefault()}));
 $("extendGo").onclick=async()=>{
  if(!extendEnabled())return;
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
@@ -7428,19 +7533,22 @@ $("extendGo").onclick=async()=>{
  if(!prompts.length&&!prompt)return alert(toneText("プロンプトを入れてにゃん"));
  $("extendGo").disabled=true;
  try{
-  const r=await fetch("/api/jobs/"+monitorJobId+"/extend",{method:"POST",
+  const srcId=extendSrcId();
+  const r=await fetch("/api/jobs/"+srcId+"/extend",{method:"POST",
    headers:{"Content-Type":"application/json"},
    body:JSON.stringify({key:$("key").value,prompt,prompts,repeat,
     storyboard_cuts:storyboardCuts,
     voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked,
     auto_concat:$("extendAutoConcat").checked,
+    branch:$("extendBranch").checked,
     seed_mode:$("extendSeed").value,
     seconds:parseFloat($("seconds").value)||undefined})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
   const ids=[...(j.concat_job_id?[j.concat_job_id]:[]),...j.job_ids.slice().reverse()];
   myJobIds=[...ids,...myJobIds.filter(x=>!ids.includes(x))].slice(0,20);
   localStorage.setItem("telaMyJobs",JSON.stringify(myJobIds));
-  extendInfoFor=null;extendDirty=false;chainSig="";
+  if($("extendBranch").checked){extendSourceId=srcId;extendSourcePinned=true;monitorJobId=srcId;monitorPinned=true}
+  extendInfoFor=null;extendDirty=false;chainSig="";extendThumbSig="";
   $("extendStatus").textContent=toneText("延長をキューに入れたにゃん")+
    `（${j.job_ids.length}${toneText("区間")}`+
    (j.inherited&&j.inherited.identity?"・"+toneText("人物強化を引き継ぎました"):"")+
@@ -7697,6 +7805,39 @@ function applyQuick(on){document.body.classList.toggle("quick-on",on);
  $("quickActionsMode").checked=on;localStorage.setItem("telaQuickActions",on?"1":"0");}
 $("quickActionsMode").addEventListener("change",e=>applyQuick(e.target.checked));
 applyQuick(localStorage.getItem("telaQuickActions")!=="0");
+/* NSFWモード: 設定のデフォルトモードで切替。画像=セーフNSFW+Animagine特化、
+   動画=特化LoRA(2dan1m 0.9、商用可確認済み)をLoRA行へ自動投入。 */
+let nsfwPrev=null;
+function applyNsfwMode(on){
+ document.body.dataset.nsfwMode=on?"1":"0";
+ $("nsfwBadge").style.display=on?"inline-block":"none";
+ $("defaultMode").value=on?"nsfw":"normal";
+ localStorage.setItem("telaDefaultMode",on?"nsfw":"normal");
+ if(on){
+  if(!nsfwPrev)nsfwPrev={safety:$("animaSafety").value,
+   model:$("animaModel").value,steps:$("animaSteps").value,
+   cfg:$("animaCfg").value,advanced:$("advancedMode").checked};
+  $("animaSafety").value="nsfw";
+  $("animaModel").value="animagine";
+  $("animaModel").dispatchEvent(new Event("change"));
+  if(!$("advancedMode").checked){
+   $("advancedMode").checked=true;
+   $("advancedMode").dispatchEvent(new Event("change"));}
+  const f="2d_nsfw_minimax_h3_v1.safetensors";
+  if(!loraRows.some(r=>r.file===f)){
+   loraRows.push({file:f,strength:0.9,enabled:true});}
+  loraFetch();
+ }else if(nsfwPrev){
+  $("animaSafety").value=nsfwPrev.safety;
+  $("animaModel").value=nsfwPrev.model;
+  $("animaModel").dispatchEvent(new Event("change"));
+  loraRows=loraRows.filter(r=>r.file!=="2d_nsfw_minimax_h3_v1.safetensors");
+  loraRender();nsfwPrev=null;
+ }
+}
+$("defaultMode").addEventListener("change",e=>
+ applyNsfwMode(e.target.value==="nsfw"));
+if(localStorage.getItem("telaDefaultMode")==="nsfw")applyNsfwMode(true);
 $("advancedMode").addEventListener("change",e=>{
  $("loraBox").style.display=e.target.checked?"block":"none";
  localStorage.setItem("telaAdvanced",e.target.checked?"1":"0");
@@ -8303,7 +8444,7 @@ $("animaSetup").onclick=async()=>{
 };
 
 $("animaModel").onchange=()=>{
- const p={turbo:[10,1],aesthetic:[30,4],mid:[16,2]}[$("animaModel").value];
+ const p={turbo:[10,1],aesthetic:[30,4],mid:[16,2],animagine:[28,5]}[$("animaModel").value];
  if(p){$("animaSteps").value=p[0];$("animaCfg").value=p[1];}
 };
 $("animaSize").onchange=()=>{
@@ -8632,6 +8773,9 @@ class H(BaseHTTPRequestHandler):
                     t = float(parse_qs(u.query).get("t", ["0"])[0])
                 except Exception:
                     t = 0.0
+                if t < 0:
+                    dur = float(_qc_probe(f).get("duration") or 0)
+                    t = max(0.0, dur - 0.1)
                 data = qc_frame_jpeg(f, t)
                 if not data:
                     self.send_json({"error": "フレーム取得失敗"}, 500); return
@@ -8833,7 +8977,7 @@ class H(BaseHTTPRequestHandler):
                 if not idea or len(idea) > 4000:
                     self.send_json({"error": "日本語の説明を4000字以内で入れてにゃん"}, 400); return
                 safety = body.get("safety") if body.get("safety") in \
-                    ("safe", "sensitive", "nsfw") else "safe"
+                    ("safe", "sensitive", "nsfw", "explicit") else "safe"
                 model = str(body.get("model") or OLLAMA_DEFAULT_MODEL)
                 try:
                     prompt, elapsed = anima_expand(idea, safety, model)
@@ -8846,14 +8990,20 @@ class H(BaseHTTPRequestHandler):
             if not prompt or len(prompt) > 4000:
                 self.send_json({"error": "プロンプトを4000字以内で入れてにゃん"}, 400); return
             model_kind = body.get("model") if body.get("model") in \
-                ("turbo", "aesthetic", "mid") else "turbo"
-            need = ["clip", "vae"] + (["turbo", "aesthetic"]
-                                      if model_kind == "mid"
-                                      and not anima_file_path("merged")
-                                      else [model_kind if model_kind != "mid"
-                                            else "merged"])
-            missing = [f"{ANIMA_FILES[k][0]}/{ANIMA_FILES[k][1]}"
-                       for k in need if not anima_file_path(k)]
+                ("turbo", "aesthetic", "mid", "animagine") else "turbo"
+            if model_kind == "animagine":
+                ck_ok = any((Path(d) / "checkpoints" / ANIMAGINE_FILE).is_file()
+                            for d in anima_models_dirs())
+                missing = [] if ck_ok else \
+                    [f"checkpoints/{ANIMAGINE_FILE}"]
+            else:
+                need = ["clip", "vae"] + (["turbo", "aesthetic"]
+                                          if model_kind == "mid"
+                                          and not anima_file_path("merged")
+                                          else [model_kind if model_kind != "mid"
+                                                else "merged"])
+                missing = [f"{ANIMA_FILES[k][0]}/{ANIMA_FILES[k][1]}"
+                           for k in need if not anima_file_path(k)]
             if missing and not MOCK:
                 self.send_json({"error": "モデル未配置にゃん: " +
                                 ", ".join(missing) +
