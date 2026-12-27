@@ -2036,6 +2036,30 @@ or first-frame image is provided):
    IS provided, never write <Picture K> tags (keyframes are unlabeled);
    use the compact time-breakdown format with the same identity lock.
 
+HARD RULES - FIRST-FRAME SCENE LOCK (highest priority, whenever a
+first-frame image is provided):
+8. The first-frame image IS the opening scene: its location, background,
+   props, lighting, composition, camera framing AND the character's pose
+   are already fixed. You cannot see the image, so NEVER name, guess or
+   invent a location or background. Do not write words like beach, sea,
+   ocean, palm trees, pool, classroom, park, forest, city street, cafe,
+   bedroom or any other specific place UNLESS that place is explicitly
+   written in the user's idea. If the idea does not name a place, refer
+   to it only as "the exact same location and background as in the
+   opening frame" and describe no scenery beyond that.
+9. Never invent a pose or posture change. Do not write that she stands,
+   sits, walks, runs, lies down or turns around unless the user's idea
+   explicitly asks for that movement. Default: she stays in exactly the
+   same pose and position as in the opening frame, and only the action
+   named in the idea happens. Do not mention posture words at all, not
+   even negated ("without standing or sitting" still plants the pose). The example below mentions a beach ONLY
+   because that example idea explicitly says so; never copy its location,
+   props or posture into other prompts.
+10. Unless the user explicitly requests a camera move or a scene change,
+    state explicitly in the prompt: static camera, fixed background,
+    maintain the opening frame scene unchanged throughout, no scene
+    change, no new objects appearing in the background.
+
 Example of correct subject resolution:
 Japanese idea: "砂浜で麦わら帽子をかぶってくるりと回ると体が光ってビキニに変身して海へ走っていく"
 Correct: "0-3s: The same girl from the character reference image stands on the beach
@@ -2068,7 +2092,10 @@ Other rules:
 - Length: about 180-320 words, scaled to the duration. Concrete visual detail.
 - Before outputting, silently check: character in the opening sentence and at 0s;
   every verb's subject is the character; reference roles named; transformation
-  keeps the same person. If any check fails, rewrite before outputting."""
+  keeps the same person; and, when a first-frame image is provided, NO location,
+  background or posture appears that is not written in the user's idea, and
+  static camera / fixed background / maintain the opening frame scene is stated.
+  If any check fails, rewrite before outputting."""
 
 _CHAR_WORDS = re.compile(r"\b(she|her|girl|woman|character|protagonist|he|his|man|boy|person)\b", re.I)
 _BAD_PATTERNS = re.compile(
@@ -2077,7 +2104,132 @@ _BAD_PATTERNS = re.compile(
     r"\b(?:hat|dress|bikini|outfit|object) (?:begins to |starts to )?(?:rotate|spin|glow|transform))",
     re.I)
 
-def _expand_problems(text, has_first, ref_count, has_last=False):
+# INフレームありで指示にない場所を補う事故（ベンチ→beach）の検出用。
+# 英語の場所語 -> 指示側で許可とみなす語（日本語/英語）。
+_SCENE_PLACE_WORDS = {
+    "beach": ("beach", "砂浜", "ビーチ", "浜辺", "海岸"),
+    "sea": ("sea", "ocean", "海"),
+    "ocean": ("sea", "ocean", "海"),
+    "palm": ("palm", "ヤシ", "椰子"),
+    "pool": ("pool", "プール"),
+    "classroom": ("classroom", "教室"),
+    "schoolyard": ("schoolyard", "校庭", "中庭"),
+    "park": ("park", "公園"),
+    "forest": ("forest", "森", "林"),
+    "mountain": ("mountain", "山"),
+    "street": ("street", "通り", "街路", "道路"),
+    "city": ("city", "街", "都市", "都会"),
+    "cafe": ("cafe", "café", "カフェ", "喫茶"),
+    "bedroom": ("bedroom", "寝室", "ベッドルーム"),
+    "bathroom": ("bathroom", "浴室", "風呂", "トイレ"),
+    "kitchen": ("kitchen", "台所", "キッチン"),
+    "garden": ("garden", "庭", "ガーデン"),
+    "shrine": ("shrine", "神社"),
+    "temple": ("temple", "寺"),
+    "station": ("station", "駅"),
+    "office": ("office", "オフィス", "事務所", "会社"),
+    "rooftop": ("rooftop", "屋上"),
+    "library": ("library", "図書館", "図書室"),
+    "gym": ("gym", "体育館", "ジム"),
+    "hospital": ("hospital", "病院"),
+    "restaurant": ("restaurant", "レストラン", "食堂"),
+    "lake": ("lake", "湖"),
+    "river": ("river", "川", "河"),
+    "waterfall": ("waterfall", "滝"),
+    "desert": ("desert", "砂漠"),
+    "snowfield": ("snowfield", "雪原"),
+    "island": ("island", "島"),
+    "harbor": ("harbor", "harbour", "港"),
+    "harbour": ("harbor", "harbour", "港"),
+    "bench": ("bench", "ベンチ"),
+    "parasol": ("parasol", "パラソル"),
+}
+# 姿勢語 -> 指示側で許可とみなす語。指示に無い姿勢の断定・変更を検出する。
+_SCENE_POSE_WORDS = {
+    "stands": ("stand", "立"),
+    "standing": ("stand", "立"),
+    "sits": ("sit", "座"),
+    "sitting": ("sit", "座"),
+    "seated": ("sit", "座"),
+    "walks": ("walk", "歩"),
+    "walking": ("walk", "歩"),
+    "runs": ("run", "走", "駆け"),
+    "running": ("run", "走", "駆け"),
+    "lies": ("lie", "寝転", "横たわ"),
+    "lying": ("lie", "寝転", "横たわ"),
+    "kneels": ("kneel", "膝をつ", "ひざまず"),
+    "kneeling": ("kneel", "膝をつ", "ひざまず"),
+}
+
+def _scene_lock_problems(text, idea):
+    """INフレームあり変換で、指示にない場所・姿勢が補われていないか検査。"""
+    problems = []
+    low = text.lower()
+    # 制服等の衣装表現は場所の断定ではないので除外してから見る
+    scan = re.sub(r"school\s+uniform", "uniform", low)
+    idea_low = (idea or "").lower()
+    invented_places = [w for w, allowed in _SCENE_PLACE_WORDS.items()
+                       if re.search(r"\b" + w + r"\b", scan)
+                       and not any(a in idea_low for a in allowed)]
+    if invented_places:
+        problems.append(
+            "invented location/background not in the user's idea: "
+            + ", ".join(sorted(invented_places))
+            + ". A first-frame image is provided, so never name or guess a "
+              "place; refer only to 'the exact same location and background "
+              "as in the opening frame'")
+    # "without standing, sitting or walking" のような否定列挙は姿勢の断定
+    # ではないので、否定節を除いてから姿勢語を見る
+    pose_scan = re.sub(r"without[^.;]*", "", scan)
+    pose_scan = re.sub(r"\bno (?:standing|sitting|walking|running)\b", "",
+                       pose_scan)
+    invented_poses = [w for w, allowed in _SCENE_POSE_WORDS.items()
+                      if re.search(r"\b" + w + r"\b", pose_scan)
+                      and not any(a in idea_low for a in allowed)]
+    if invented_poses:
+        problems.append(
+            "invented pose/posture not in the user's idea: "
+            + ", ".join(sorted(invented_poses))
+            + ". She must stay in exactly the same pose and position as in "
+              "the opening frame unless the idea explicitly asks to move")
+    if "static camera" not in low and "locked-off" not in low:
+        problems.append("scene lock missing: state 'static camera' explicitly")
+    if "fixed background" not in low and "background remains unchanged" not in low \
+            and "background stays" not in low:
+        problems.append("scene lock missing: state 'fixed background' / "
+                        "'background remains unchanged throughout' explicitly")
+    if "opening frame" not in low:
+        problems.append("scene lock missing: state 'maintain the opening "
+                        "frame scene unchanged throughout' explicitly")
+    return problems
+
+SCENE_LOCK_LINE = (
+    "\n\nSCENE LOCK (highest priority): Maintain the opening frame scene "
+    "exactly throughout: the same location, background, props, lighting, "
+    "composition and camera framing as in the first frame, with the "
+    "character in the same pose and position unless the action above "
+    "explicitly moves her. Static camera, fixed background, background "
+    "remains unchanged throughout, no scene change, no new background "
+    "objects, no location change.")
+
+def apply_scene_lock(prompt_text, has_first, camera=None):
+    """INフレームあり変換結果へ場面固定を決定的に付加する（LLM任せにしない）。
+    シネマモードでカメラ移動が明示選択されている場合は static camera の
+    断定だけ外し、背景・場面固定は維持する。"""
+    if not has_first or "SCENE LOCK" in prompt_text:
+        return prompt_text
+    movement = [t for t in ((camera or {}).get("movement") or [])]
+    movement = [_term_of(t) for t in movement]
+    moving = [t for t in movement if "static" not in t and "locked" not in t]
+    if moving:
+        line = SCENE_LOCK_LINE.replace(
+            "Static camera, fixed background,",
+            "Fixed background (only the user-selected camera movement is "
+            "allowed),")
+        return prompt_text + line
+    return prompt_text + SCENE_LOCK_LINE
+
+def _expand_problems(text, has_first, ref_count, has_last=False, idea=""):
     problems = []
     if (has_first or ref_count) and not _CHAR_WORDS.search(text[:600]):
         problems.append("the main character is not present in the opening / at 0s")
@@ -2092,6 +2244,8 @@ def _expand_problems(text, has_first, ref_count, has_last=False):
         if "face" not in low or "body proportion" not in low:
             problems.append("identity lock missing: state the same face and same "
                             "body proportions as the reference throughout")
+    if has_first:
+        problems += _scene_lock_problems(text, idea)
     if "<d>" in text:
         problems.append("do not write dialogue text or <d> tags; exact lines "
                         "are inserted after conversion - stage the speaking "
@@ -2605,7 +2759,13 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
     if model not in models:
         raise RuntimeError(f"モデル {model} がPCに無い。入っているもの: {', '.join(models)}")
     inputs = []
-    inputs.append("first-frame image: provided (exact opening frame, character visible at 0s)"
+    inputs.append("first-frame image: provided (exact opening frame, character visible at 0s; "
+                  "SCENE LOCK: its location, background, composition and the character's pose "
+                  "are already fixed and you cannot see them - never name or invent a place, "
+                  "background or posture that is not written in the idea; refer only to 'the "
+                  "exact same location and background as in the opening frame', keep her in the "
+                  "same pose unless the idea explicitly moves her, and state static camera / "
+                  "fixed background / maintain the opening frame scene unchanged throughout)"
                   if has_first else "first-frame image: none")
     inputs.append("last-frame image: provided (exact ending frame)"
                   if has_last else "last-frame image: none")
@@ -2670,7 +2830,8 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
         text = re.sub(r"^```(?:text|markdown)?\s*|\s*```$", "", text).strip()
         if not text:
             raise RuntimeError("Ollamaから空の返答だったにゃん。もう一度変換してにゃん")
-        problems = _expand_problems(text, has_first, ref_count, has_last)
+        problems = _expand_problems(text, has_first, ref_count, has_last,
+                                    idea=idea)
         if not problems:
             break
         messages = messages + [
@@ -2679,13 +2840,17 @@ def expand_prompt(idea, seconds, size, model, has_first, has_last, ref_count,
              "Rewrite the whole prompt fixing these problems: " + "; ".join(problems) +
              ". The main character must be visible from the first frame, be the "
              "subject of every action verb, wear/use the reference items, and stay "
-             "the same person through any transformation. Output ONLY the prompt."}]
+             "the same person through any transformation. If a first-frame image "
+             "is provided, never name a location, background or posture that is "
+             "not written in the user's idea; keep the exact opening frame scene "
+             "with static camera and fixed background. Output ONLY the prompt."}]
     text = apply_camera_directive(text, _merge_assigned_effect_times(text, camera), seconds)
     if dialogue:
         text = apply_dialogue(text, dialogue, seconds,
                               speaker_map=speaker_map, sfx_audio=sfx_audio)
     elif cut_dialogue:
         text = strip_dialogue(text)  # カット側セリフは絵コンテブロックへ入る
+    text = apply_scene_lock(text, has_first, camera)
     return text, round(time.time() - t0, 1)
 
 
