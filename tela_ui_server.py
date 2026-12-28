@@ -1327,14 +1327,30 @@ _anima_load_history()
 
 def anima_job_view(job):
     p = job.get("params") or {}
-    est = max(4.0, (p.get("width", 1216) * p.get("height", 832) / 1e6)
-              * p.get("steps", 10) * 0.95 + 3)
+    # 実測ベース推定（2026-12-28）: Animagine 1216x832/28step I2Iは10〜18秒。
+    # Anima系はモデル切替・再読込で100秒超になることがあり、旧推定
+    # （約16秒）だと推定超過＝「デコード/保存」表示が長く出て
+    # デコードでループしているように見えた。切替分を推定に含める。
+    mp = p.get("width", 1216) * p.get("height", 832) / 1e6
+    steps = p.get("steps", 10)
+    if p.get("model") == "animagine":
+        est = max(6.0, mp * steps * 0.55 + 6)
+    elif p.get("model") == "mid":
+        est = max(10.0, mp * steps * 0.95 + 30)
+    else:
+        est = max(10.0, mp * steps * 0.95 + 40)
     elapsed = job.get("elapsed")
     if job.get("status") == "running" and job.get("started"):
         elapsed = round(time.time() - job["started"], 1)
-    pct = 100 if job.get("status") == "done" else (
-        min(95, int((elapsed or 0) * 100 / est))
-        if job.get("status") == "running" else 0)
+    if job.get("status") == "done":
+        pct = 100
+    elif job.get("status") == "running":
+        e = elapsed or 0
+        # 推定超過後も95%で固まって見えないよう、ゆっくり進める
+        pct = (min(95, int(e * 100 / est)) if e <= est
+               else min(99, 95 + int((e - est) / 20)))
+    else:
+        pct = 0
     return {"id": job.get("id"), "status": job.get("status"),
             "error": job.get("error"), "elapsed": elapsed,
             "saved_path": job.get("saved_path"), "params": p,
@@ -4231,7 +4247,8 @@ def _enqueue_new(new_jobs):
     return ahead
 
 def _extend_job(src, prev_id, chain, index, prompt, seconds, seed,
-                dialogue=None, storyboard_cut=None, speaker_map=None):
+                dialogue=None, storyboard_cut=None, speaker_map=None,
+                lora_strength=None, nsfw_mode=False):
     """延長区間ジョブ1件を作る（素材コピー込み、キュー投入は別）。"""
     mode = src.get("mode") or "normal"
     if mode == "v2v":
@@ -4243,6 +4260,21 @@ def _extend_job(src, prev_id, chain, index, prompt, seconds, seed,
            ("size", "refs", "voice_audio", "sfx_audio", "camera",
             "save_dir", "project_id", "idea", "ollama_model", "gpu_device",
             "identity_chain", "loras", "lora_preset")}
+    if lora_strength is not None:
+        loras = clean_lora_entries(job.get("loras") or [])
+        nsfw_file = NSFW_VIDEO_LORA["file"]
+        if any(e["file"] == nsfw_file for e in loras):
+            for e in loras:
+                if e["file"] == nsfw_file:
+                    e["strength"] = lora_strength; e["enabled"] = True
+        elif loras:
+            for e in loras:
+                if e["enabled"]:
+                    e["strength"] = lora_strength
+        elif nsfw_mode:
+            loras = [{"file": nsfw_file, "strength": lora_strength,
+                      "enabled": True}]
+        job["loras"] = loras
     frames = int(round(seconds * 24))
     full = (prompt or "").strip()
     if "CONTINUATION (this clip continues" not in full:
@@ -4433,6 +4465,12 @@ def create_extend(src_id, body):
     seed_mode = str(body.get("seed_mode") or "increment")
     base_seed = int(src.get("seed") or 42)
     branch = bool(body.get("branch"))
+    try:
+        lora_strength = float(body.get("lora_strength"))
+        lora_strength = round(max(0.4, min(1.0, lora_strength)), 2)
+    except (TypeError, ValueError):
+        lora_strength = None
+    nsfw_mode = bool(body.get("nsfw_mode"))
     with _chain_lock:
         chain = _resolve_chain_branch(src) if branch else _resolve_chain(src)
         total = len(chain["segments"]) + repeat
@@ -4465,7 +4503,9 @@ def create_extend(src_id, body):
                               prompt, seconds, seed,
                               dialogue=seg_dialogue,
                               storyboard_cut=(k + 1 if cut else None),
-                              speaker_map=speaker_map)
+                              speaker_map=speaker_map,
+                              lora_strength=lora_strength,
+                              nsfw_mode=nsfw_mode)
             if seg_dialogue or (not cut and body.get("voice_audio")):
                 job["voice_audio"] = True
                 _save_meta(job)
@@ -4502,7 +4542,8 @@ def create_extend(src_id, body):
                                1 for c in sb_cuts
                                if str(c.get("dialogue") or
                                       c.get("line") or "").strip()),
-                          "sfx_audio": src.get("sfx_audio", True)}}, None
+                          "sfx_audio": src.get("sfx_audio", True),
+                          "lora_strength": lora_strength}}, None
 
 def retake_segment(chain_id, seg_id, body):
     """区間だけ作り直す。チェーン内の位置はそのまま差し替える。"""
@@ -6009,6 +6050,11 @@ body[data-theme="noir"] #animaHistory h2{color:#e5e5e5}
     <div id="extendThumbs" class="extthumbs"></div>
     <div id="extendSourceLabel" class="note"></div>
     <label class="extcheck"><input id="extendBranch" type="checkbox" checked><span>🌿 同じ元動画から分岐して延長（元動画を保持して何度も生成）</span></label>
+    <label>LoRA強度（延長区間）<span class="en">LORA STRENGTH</span>
+     <span style="display:flex;align-items:center;gap:10px">
+      <input id="extendLoraStrength" type="range" min="0.4" max="1.0" step="0.05" value="0.9" style="flex:1">
+      <b id="extendLoraStrengthVal">0.90</b></span>
+     <span class="note">膨らみ・変形が強い時は0.6〜0.7へ下げるにゃん（既定0.9）</span></label>
     <label>次の動き（プロンプト・編集OK）<span class="en">NEXT PROMPT</span></label>
     <textarea id="extendPrompt" placeholder="例：ゆっくり振り返って、小さく手を振る"></textarea>
     <div class="extrow">
@@ -7516,6 +7562,12 @@ $("extendPanel").addEventListener("drop",e=>{
 /* ドロップを外してもブラウザが動画へ遷移しないように */
 ["dragover","drop"].forEach(ev=>document.addEventListener(ev,e=>{
  if(e.dataTransfer&&[...e.dataTransfer.types].includes("Files"))e.preventDefault()}));
+(()=>{const el=$("extendLoraStrength");if(!el)return;
+ const saved=parseFloat(localStorage.getItem("telaExtendLoraStrength"));
+ if(saved>=0.4&&saved<=1.0)el.value=saved;
+ const sync=()=>{$("extendLoraStrengthVal").textContent=Number(el.value).toFixed(2);
+  localStorage.setItem("telaExtendLoraStrength",el.value)};
+ el.addEventListener("input",sync);sync();})();
 $("extendGo").onclick=async()=>{
  if(!extendEnabled())return;
  if(!$("key").value)return alert(toneText("実行キーを入れてにゃん"));
@@ -7541,6 +7593,8 @@ $("extendGo").onclick=async()=>{
     voice_audio:$("voiceAudio").checked,sfx_audio:$("sfxAudio").checked,
     auto_concat:$("extendAutoConcat").checked,
     branch:$("extendBranch").checked,
+    lora_strength:parseFloat($("extendLoraStrength").value),
+    nsfw_mode:localStorage.getItem("telaDefaultMode")==="nsfw",
     seed_mode:$("extendSeed").value,
     seconds:parseFloat($("seconds").value)||undefined})});
   const j=await r.json();if(!r.ok)throw new Error(j.error||r.status);
@@ -8564,7 +8618,7 @@ $("animaGo").onclick=async()=>{
      $("animaJobStatus").textContent="生成失敗: "+s.error;
      animaLoadHistory();
     }else{
-     animaSetState("busy",s.overtime?"仕上げ中（デコード/保存）":(s.stage||"生成中"),
+     animaSetState("busy",s.overtime?"生成中（モデル読込・切替で推定超過）":(s.stage||"生成中"),
       `経過${fmtDur(s.elapsed||sec)}／推定約${fmtDur(s.estimate||0)}${s.overtime?"・推定超過":""}`,
       s.percent??3);
      $("animaJobStatus").textContent=s.status==="queued"
